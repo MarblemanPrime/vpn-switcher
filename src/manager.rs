@@ -1,10 +1,13 @@
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use crate::proton::{ProtonBackend, SystemProtonBackend};
-use crate::state::{StateStore, is_valid_server_name};
+use crate::state::{StateStore, default_state_path, is_valid_server_name, switch_lock_path};
 use crate::warp::{SystemWarpBackend, WarpBackend, WarpState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -55,8 +58,14 @@ pub struct VpnManager {
     warp: Box<dyn WarpBackend>,
     proton: Box<dyn ProtonBackend>,
     switch_lock: Mutex<()>,
+    switch_lock_file: PathBuf,
     switching_state: Mutex<(bool, String)>,
     on_status_change: Mutex<Option<StatusCallback>>,
+}
+
+struct SwitchGuard<'a> {
+    _mem_guard: MutexGuard<'a, ()>,
+    _file_lock: Option<File>,
 }
 
 impl Default for VpnManager {
@@ -75,14 +84,47 @@ impl VpnManager {
         warp: Box<dyn WarpBackend>,
         proton: Box<dyn ProtonBackend>,
     ) -> Self {
+        let switch_lock_file = if state_store.path() == default_state_path() {
+            switch_lock_path()
+        } else {
+            state_store.path().with_file_name("switch.lock")
+        };
         Self {
             state_store,
             warp,
             proton,
             switch_lock: Mutex::new(()),
+            switch_lock_file,
             switching_state: Mutex::new((false, String::new())),
             on_status_change: Mutex::new(None),
         }
+    }
+
+    fn try_acquire_switch_lock(&self) -> Option<SwitchGuard<'_>> {
+        let mem_guard = self.switch_lock.try_lock().ok()?;
+        if let Some(parent) = self.switch_lock_file.parent() {
+            let _ = fs::create_dir_all(parent);
+            let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&self.switch_lock_file)
+            .ok()?;
+        if file.try_lock().is_err() {
+            return None;
+        }
+        Some(SwitchGuard {
+            _mem_guard: mem_guard,
+            _file_lock: Some(file),
+        })
+    }
+
+    pub fn state_store(&self) -> &StateStore {
+        &self.state_store
     }
 
     pub fn set_on_status_change(&self, cb: StatusCallback) {
@@ -179,7 +221,7 @@ impl VpnManager {
     }
 
     pub fn switch_to_warp(&self) -> SwitchResult {
-        let Ok(_guard) = self.switch_lock.try_lock() else {
+        let Some(_guard) = self.try_acquire_switch_lock() else {
             return SwitchResult {
                 ok: false,
                 target: "busy",
@@ -263,7 +305,7 @@ impl VpnManager {
             }
         }
 
-        let Ok(_guard) = self.switch_lock.try_lock() else {
+        let Some(_guard) = self.try_acquire_switch_lock() else {
             return SwitchResult {
                 ok: false,
                 target: "busy",
@@ -363,7 +405,7 @@ impl VpnManager {
     }
 
     pub fn disconnect_all(&self) -> SwitchResult {
-        let Ok(_guard) = self.switch_lock.try_lock() else {
+        let Some(_guard) = self.try_acquire_switch_lock() else {
             return SwitchResult {
                 ok: false,
                 target: "busy",

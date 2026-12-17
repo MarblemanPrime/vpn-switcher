@@ -14,6 +14,9 @@ use vpn_switcher::proton::{
     JSON_SENTINEL, ProtonBackend, ProtonConnectOutcome, ProtonInstallKind,
     parse_nmcli_proton_server, parse_sentinel_json, split_nmcli_terse_line,
 };
+use vpn_switcher::shortcut::{
+    DEFAULT_SHORTCUT, ShortcutSpec, format_gvariant_string_list, parse_gvariant_string_list,
+};
 use vpn_switcher::state::{
     MAX_RECENT_SERVERS, StateStore, SwitcherState, is_valid_server_name,
     read_proton_persisted_server_from_paths, read_proton_recents_server_from_paths,
@@ -157,6 +160,7 @@ fn state_store_roundtrip_and_recent_dedup_cap() {
         last_proton_server: Some("FR#185".to_string()),
         recent_proton_servers: vec!["FR#185".to_string(), "CH#12".to_string()],
         last_active_vpn: Some("proton".to_string()),
+        shortcut_binding: None,
     };
     store.save(&saved).unwrap();
     assert_eq!(store.load(), saved);
@@ -405,11 +409,13 @@ fn server_name_validation_and_state_sanitization() {
             "bad;cmd".to_string(),
         ],
         last_active_vpn: Some("unknown".to_string()),
+        shortcut_binding: Some("super+ctrl+s".to_string()),
     };
     let clean = dirty.normalized();
     assert_eq!(clean.last_proton_server, None);
     assert_eq!(clean.recent_proton_servers, vec!["FR#197".to_string()]);
     assert_eq!(clean.last_active_vpn, None);
+    assert_eq!(clean.shortcut_binding.as_deref(), Some("Super+Ctrl+S"));
 }
 
 #[test]
@@ -451,4 +457,52 @@ fn path_lookup_and_private_lock_fallback() {
     let fallback = resolve_lock_path(None);
     assert!(!fallback.starts_with("/tmp"));
     assert!(fallback.ends_with("tray.lock"));
+}
+
+#[test]
+fn shortcut_spec_parsing_and_formatting() {
+    let default_spec = ShortcutSpec::parse(DEFAULT_SHORTCUT).unwrap();
+    assert_eq!(default_spec.to_display(), "Super+Ctrl+S");
+    assert_eq!(default_spec.to_gtk_accel(), "<Super><Control>s");
+    assert_eq!(default_spec.to_xfce_accel(), "<Super><Primary>s");
+    assert_eq!(default_spec.to_kde_accel(), "Meta+Ctrl+S");
+
+    let lower = ShortcutSpec::parse("super+ctrl+s").unwrap();
+    assert_eq!(lower, default_spec);
+
+    let gtk = ShortcutSpec::parse("<Primary><Super>s").unwrap();
+    assert_eq!(gtk, default_spec);
+
+    let fn_key = ShortcutSpec::parse("ctrl+alt+f12").unwrap();
+    assert_eq!(fn_key.to_display(), "Ctrl+Alt+F12");
+    assert_eq!(fn_key.to_gtk_accel(), "<Control><Alt>F12");
+
+    assert!(ShortcutSpec::parse("s").is_err());
+    assert!(ShortcutSpec::parse("").is_err());
+    assert!(ShortcutSpec::parse("Super+Bogus+S").is_err());
+    assert!(ShortcutSpec::parse("super+ctrl+s;rm").is_err());
+}
+
+#[test]
+fn gvariant_string_list_roundtrip_and_preservation() {
+    assert!(parse_gvariant_string_list("@as []").is_empty());
+    assert_eq!(format_gvariant_string_list(&[]), "@as []");
+
+    let existing = "['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']";
+    let mut list = parse_gvariant_string_list(existing);
+    assert_eq!(list.len(), 1);
+
+    let vpn_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/vpn-switcher/";
+    list.push(vpn_path.to_string());
+    let encoded = format_gvariant_string_list(&list);
+    let decoded = parse_gvariant_string_list(&encoded);
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(
+        decoded[0],
+        "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
+    );
+    assert_eq!(decoded[1], vpn_path);
+
+    list.retain(|p| p != vpn_path);
+    assert_eq!(format_gvariant_string_list(&list), existing);
 }

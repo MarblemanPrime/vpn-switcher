@@ -11,8 +11,11 @@ use std::thread;
 use std::time::Duration;
 
 use crate::icons::{IconState, icon_for};
-use crate::manager::{ActiveVpn, SwitchResult, VpnManager, VpnStatus};
-use crate::notify::send_notification;
+use crate::manager::{ActiveVpn, VpnManager, VpnStatus};
+use crate::notify::{notify_switch, send_notification};
+use crate::shortcut::{
+    DEFAULT_SHORTCUT, ShortcutSpec, disable_shortcut, enable_shortcut, shortcut_status,
+};
 use crate::state::runtime_lock_path;
 
 #[derive(Debug, Clone)]
@@ -21,18 +24,32 @@ pub enum TrayCommand {
     SwitchToWarp,
     SwitchToProton(Option<String>),
     DisconnectAll,
-    Refresh,
+    ToggleShortcut,
+    Refresh(bool),
     Quit,
 }
 
 pub struct VpnTray {
     pub status: VpnStatus,
+    pub shortcut_enabled: bool,
+    pub shortcut_binding: String,
     tx: Sender<TrayCommand>,
 }
 
 impl VpnTray {
     pub fn new(status: VpnStatus, tx: Sender<TrayCommand>) -> Self {
-        Self { status, tx }
+        Self {
+            status,
+            shortcut_enabled: false,
+            shortcut_binding: DEFAULT_SHORTCUT.to_string(),
+            tx,
+        }
+    }
+
+    pub fn with_shortcut(mut self, shortcut_enabled: bool, shortcut_binding: String) -> Self {
+        self.shortcut_enabled = shortcut_enabled;
+        self.shortcut_binding = shortcut_binding;
+        self
     }
 
     fn send(&self, cmd: TrayCommand) {
@@ -255,7 +272,14 @@ impl Tray for VpnTray {
         items.push(MenuItem::Standard(StandardItem {
             label: "Refresh Status".to_string(),
             enabled: !busy,
-            activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::Refresh)),
+            activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::Refresh(true))),
+            ..Default::default()
+        }));
+        items.push(MenuItem::Checkmark(CheckmarkItem {
+            label: format!("Shortcut: {}", self.shortcut_binding),
+            checked: self.shortcut_enabled,
+            enabled: !busy,
+            activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::ToggleShortcut)),
             ..Default::default()
         }));
         items.push(MenuItem::Separator);
@@ -316,13 +340,25 @@ fn update_tray_if_changed(
     }
 }
 
+fn resolve_initial_shortcut(manager: &VpnManager) -> (bool, String) {
+    let sc = shortcut_status();
+    let stored = manager.state_store().load().shortcut_binding;
+    let binding = sc
+        .binding
+        .or(stored)
+        .unwrap_or_else(|| DEFAULT_SHORTCUT.to_string());
+    (sc.enabled, binding)
+}
+
 pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()> {
     let _lock = InstanceLock::acquire()?;
     let (tx, rx) = mpsc::channel::<TrayCommand>();
 
     let initial_status = manager.get_status();
+    let (sc_enabled, sc_binding) = resolve_initial_shortcut(&manager);
+    let shortcut_state = Arc::new(Mutex::new((sc_enabled, sc_binding.clone())));
     let last_status = Arc::new(Mutex::new(initial_status.clone()));
-    let tray = VpnTray::new(initial_status, tx.clone());
+    let tray = VpnTray::new(initial_status, tx.clone()).with_shortcut(sc_enabled, sc_binding);
     let handle = tray
         .assume_sni_available(true)
         .spawn()
@@ -367,7 +403,7 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                 return;
             }
             if !busy_poll.load(Ordering::SeqCst) {
-                let _ = tx_poll.send(TrayCommand::Refresh);
+                let _ = tx_poll.send(TrayCommand::Refresh(false));
             }
         }
     });
@@ -403,12 +439,104 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                     notify_switch(&res);
                 }));
             }
-            TrayCommand::Refresh => {
+            TrayCommand::ToggleShortcut => {
+                if busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Some(prev) = active_worker.take() {
+                    let _ = prev.join();
+                }
+                let mgr = Arc::clone(&manager);
+                let busy_flag = Arc::clone(&busy);
+                let handle_sc = handle.clone();
+                let sc_state = Arc::clone(&shortcut_state);
+                active_worker = Some(thread::spawn(move || {
+                    let (currently_enabled, current_binding) = sc_state
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or((false, DEFAULT_SHORTCUT.to_string()));
+                    if currently_enabled {
+                        match disable_shortcut() {
+                            Ok(_) => {
+                                if let Ok(mut g) = sc_state.lock() {
+                                    g.0 = false;
+                                }
+                                let _ = handle_sc.update(|t: &mut VpnTray| {
+                                    t.shortcut_enabled = false;
+                                });
+                                send_notification(
+                                    "VPN Switcher",
+                                    &format!("Disabled shortcut ({current_binding})."),
+                                    "input-keyboard",
+                                );
+                            }
+                            Err(err) => {
+                                send_notification(
+                                    "VPN Switcher Shortcut Error",
+                                    &err,
+                                    "dialog-error",
+                                );
+                            }
+                        }
+                    } else {
+                        let spec = ShortcutSpec::parse(&current_binding)
+                            .or_else(|_| ShortcutSpec::parse(DEFAULT_SHORTCUT))
+                            .expect("DEFAULT_SHORTCUT must always parse");
+                        match enable_shortcut(&spec) {
+                            Ok(st) => {
+                                let disp = st.binding.unwrap_or_else(|| spec.to_display());
+                                let _ = mgr.state_store().set_shortcut_binding(Some(&disp));
+                                if let Ok(mut g) = sc_state.lock() {
+                                    *g = (true, disp.clone());
+                                }
+                                let disp_ui = disp.clone();
+                                let _ = handle_sc.update(|t: &mut VpnTray| {
+                                    t.shortcut_enabled = true;
+                                    t.shortcut_binding = disp_ui;
+                                });
+                                send_notification(
+                                    "VPN Switcher",
+                                    &format!("Shortcut {disp} enabled."),
+                                    "input-keyboard",
+                                );
+                            }
+                            Err(err) => {
+                                send_notification(
+                                    "VPN Switcher Shortcut Error",
+                                    &err,
+                                    "dialog-error",
+                                );
+                            }
+                        }
+                    }
+                    busy_flag.store(false, Ordering::SeqCst);
+                }));
+            }
+            TrayCommand::Refresh(manual) => {
                 if busy.load(Ordering::SeqCst) {
                     continue;
                 }
                 let status = manager.get_status();
                 update_tray_if_changed(&handle, &last_status, status);
+                if manual {
+                    let (sc_en, sc_bind) = resolve_initial_shortcut(&manager);
+                    let mut changed = false;
+                    if let Ok(mut g) = shortcut_state.lock()
+                        && *g != (sc_en, sc_bind.clone())
+                    {
+                        *g = (sc_en, sc_bind.clone());
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = handle.update(|t: &mut VpnTray| {
+                            t.shortcut_enabled = sc_en;
+                            t.shortcut_binding = sc_bind;
+                        });
+                    }
+                }
             }
             TrayCommand::Quit => {
                 let (lock, cvar) = &*stop_signal;
@@ -432,17 +560,4 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
     }
     handle.shutdown().wait();
     Ok(())
-}
-
-fn notify_switch(res: &SwitchResult) {
-    if res.ok {
-        match res.target {
-            "warp" => send_notification("Cloudflare WARP", &res.message, "network-vpn"),
-            "proton" => send_notification("ProtonVPN", &res.message, "network-vpn"),
-            "disconnect" => send_notification("VPN Switcher", &res.message, "network-offline"),
-            _ => {}
-        }
-    } else if res.target != "busy" {
-        send_notification("VPN Switcher Error", &res.message, "dialog-error");
-    }
 }

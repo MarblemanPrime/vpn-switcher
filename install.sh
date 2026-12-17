@@ -14,6 +14,8 @@ DESKTOP_NAME="vpn-switcher.desktop"
 
 INSTALL_AUTOSTART=1
 INSTALL_SYSTEMD=0
+ENABLE_SHORTCUT=0
+SHORTCUT_KEY="Super+Ctrl+S"
 
 for arg in "$@"; do
     case "$arg" in
@@ -23,9 +25,16 @@ for arg in "$@"; do
         --systemd)
             INSTALL_SYSTEMD=1
             ;;
+        --shortcut)
+            ENABLE_SHORTCUT=1
+            ;;
+        --shortcut=*)
+            ENABLE_SHORTCUT=1
+            SHORTCUT_KEY="${arg#*=}"
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: ./install.sh [--no-autostart] [--systemd]
+Usage: ./install.sh [--no-autostart] [--systemd] [--shortcut[=KEY]]
 
 Builds the Rust release binary and installs:
   - ~/.local/bin/vpn-switcher
@@ -33,6 +42,7 @@ Builds the Rust release binary and installs:
   - ~/.local/share/applications/vpn-switcher.desktop
   - ~/.config/autostart/vpn-switcher.desktop (unless --no-autostart)
   - ~/.config/systemd/user/vpn-switcher.service (if --systemd is passed)
+  - Global desktop toggle shortcut (if --shortcut is passed; default Super+Ctrl+S)
 EOF
             exit 0
             ;;
@@ -81,6 +91,10 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload
     systemctl --user enable --now vpn-switcher.service
     echo "Enabled systemd user unit: ${SYSTEMD_USER_DIR}/vpn-switcher.service"
+fi
+
+if [ "$ENABLE_SHORTCUT" -eq 1 ]; then
+    "$BIN_TARGET" shortcut enable "$SHORTCUT_KEY"
 fi
 
 echo "Installed binary:        ${BIN_TARGET}"

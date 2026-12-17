@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
+use crate::manager::SwitchResult;
+
 static SESSION_CONN: OnceLock<Option<Connection>> = OnceLock::new();
 
 pub fn send_notification(summary: &str, body: &str, icon: &str) {
@@ -32,4 +34,17 @@ pub fn send_notification(summary: &str, body: &str, icon: &str) {
             4000_i32,
         ),
     );
+}
+
+pub fn notify_switch(res: &SwitchResult) {
+    if res.ok {
+        match res.target {
+            "warp" => send_notification("Cloudflare WARP", &res.message, "network-vpn"),
+            "proton" => send_notification("ProtonVPN", &res.message, "network-vpn"),
+            "disconnect" => send_notification("VPN Switcher", &res.message, "network-offline"),
+            _ => {}
+        }
+    } else if res.target != "busy" {
+        send_notification("VPN Switcher Error", &res.message, "dialog-error");
+    }
 }

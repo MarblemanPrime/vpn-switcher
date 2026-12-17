@@ -6,6 +6,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::shortcut::ShortcutSpec;
+
 pub const MAX_RECENT_SERVERS: usize = 5;
 const MAX_JSON_FILE_BYTES: u64 = 256 * 1024;
 const MAX_SERVER_NAME_LEN: usize = 64;
@@ -25,6 +27,7 @@ pub struct SwitcherState {
     pub last_proton_server: Option<String>,
     pub recent_proton_servers: Vec<String>,
     pub last_active_vpn: Option<String>,
+    pub shortcut_binding: Option<String>,
 }
 
 impl SwitcherState {
@@ -61,6 +64,10 @@ impl SwitcherState {
             Some("proton") => Some("proton".to_string()),
             _ => None,
         };
+
+        self.shortcut_binding = self
+            .shortcut_binding
+            .and_then(|s| ShortcutSpec::parse(&s).ok().map(|spec| spec.to_display()));
         self
     }
 }
@@ -159,6 +166,14 @@ impl StateStore {
     pub fn set_last_active_vpn(&self, active_vpn: Option<&str>) -> Result<SwitcherState> {
         let mut state = self.load();
         state.last_active_vpn = active_vpn.map(ToString::to_string);
+        state = state.normalized();
+        self.save(&state)?;
+        Ok(state)
+    }
+
+    pub fn set_shortcut_binding(&self, binding: Option<&str>) -> Result<SwitcherState> {
+        let mut state = self.load();
+        state.shortcut_binding = binding.map(ToString::to_string);
         state = state.normalized();
         self.save(&state)?;
         Ok(state)
@@ -317,4 +332,18 @@ pub fn resolve_lock_path(runtime_dir: Option<PathBuf>) -> PathBuf {
 
 pub fn runtime_lock_path() -> PathBuf {
     resolve_lock_path(dirs::runtime_dir())
+}
+
+pub fn resolve_switch_lock_path(runtime_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = runtime_dir {
+        return dir.join("vpn-switcher-switch.lock");
+    }
+    default_state_path()
+        .parent()
+        .map(|p| p.join("switch.lock"))
+        .unwrap_or_else(|| PathBuf::from(".vpn-switcher-switch.lock"))
+}
+
+pub fn switch_lock_path() -> PathBuf {
+    resolve_switch_lock_path(dirs::runtime_dir())
 }
