@@ -8,7 +8,9 @@ Type=simple
 ExecStart=%h/.local/bin/vpn-switcher tray
 Restart=on-failure
 RestartSec=3
-PrivateTmp=yes
+# Do not enable PrivateTmp=yes or NoNewPrivileges=yes: on Ubuntu/AppArmor systems,
+# PrivateTmp=yes places user services in an unprivileged_userns profile that blocks
+# D-Bus calls to snap.proton-vpn and breaks snap-confine.
 UMask=0077
 
 [Install]

@@ -1,5 +1,5 @@
 pkgname=vpn-switcher
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Cross-distro Rust system tray and CLI selector between Cloudflare WARP and ProtonVPN"
 arch=('x86_64' 'aarch64')

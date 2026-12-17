@@ -14,7 +14,7 @@
       packages = forAllSystems (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "vpn-switcher";
-          version = "0.3.0";
+          version = "0.3.1";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
         };

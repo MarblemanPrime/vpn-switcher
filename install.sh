@@ -298,7 +298,6 @@ Type=simple
 ExecStart=%h/.local/bin/vpn-switcher tray
 Restart=on-failure
 RestartSec=3
-PrivateTmp=yes
 UMask=0077
 
 [Install]
