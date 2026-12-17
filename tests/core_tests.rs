@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -8,13 +9,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ksni::Tray;
 use vpn_switcher::icons::{IconState, render_icon};
 use vpn_switcher::manager::{ActiveVpn, VpnManager, VpnStatus};
+use vpn_switcher::process::{command_exists_in_path, run_with_timeout};
 use vpn_switcher::proton::{
     JSON_SENTINEL, ProtonBackend, ProtonConnectOutcome, ProtonInstallKind,
     parse_nmcli_proton_server, parse_sentinel_json, split_nmcli_terse_line,
 };
 use vpn_switcher::state::{
-    MAX_RECENT_SERVERS, StateStore, SwitcherState, read_proton_persisted_server_from_paths,
-    read_proton_recents_server_from_paths,
+    MAX_RECENT_SERVERS, StateStore, SwitcherState, is_valid_server_name,
+    read_proton_persisted_server_from_paths, read_proton_recents_server_from_paths,
+    resolve_lock_path,
 };
 use vpn_switcher::tray::{VpnTray, resolve_visuals};
 use vpn_switcher::warp::{WarpBackend, WarpState, parse_warp_status_output};
@@ -377,4 +380,75 @@ fn icons_and_tray_menu_invariants() {
     assert_eq!(tray.id(), "vpn-switcher");
     let menu = tray.menu();
     assert!(menu.len() >= 8);
+}
+
+#[test]
+fn server_name_validation_and_state_sanitization() {
+    assert!(is_valid_server_name("FR#197"));
+    assert!(is_valid_server_name("US-FREE#12"));
+    assert!(is_valid_server_name("CH"));
+    assert!(is_valid_server_name("nl_01.proton"));
+
+    assert!(!is_valid_server_name(""));
+    assert!(!is_valid_server_name("   "));
+    assert!(!is_valid_server_name("-f"));
+    assert!(!is_valid_server_name("--protocol=udp"));
+    assert!(!is_valid_server_name("FR#1;rm -rf"));
+    assert!(!is_valid_server_name("FR 197"));
+    assert!(!is_valid_server_name(&"A".repeat(65)));
+
+    let dirty = SwitcherState {
+        last_proton_server: Some("-bad".to_string()),
+        recent_proton_servers: vec![
+            "--flag".to_string(),
+            "FR#197".to_string(),
+            "bad;cmd".to_string(),
+        ],
+        last_active_vpn: Some("unknown".to_string()),
+    };
+    let clean = dirty.normalized();
+    assert_eq!(clean.last_proton_server, None);
+    assert_eq!(clean.recent_proton_servers, vec!["FR#197".to_string()]);
+    assert_eq!(clean.last_active_vpn, None);
+}
+
+#[test]
+fn manager_rejects_invalid_server_name() {
+    let dir = temp_dir("manager-invalid-srv");
+    let store = StateStore::new(dir.join("state.json"));
+    let warp = FakeWarp::new(WarpState::Disconnected);
+    let proton = FakeProton::new(None, None);
+    let mgr = VpnManager::new(store, Box::new(warp), Box::new(proton));
+
+    let res = mgr.switch_to_proton(Some("-f"));
+    assert!(!res.ok);
+    assert_eq!(res.target, "proton");
+    assert!(res.message.contains("Invalid ProtonVPN server name"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn process_runner_forwards_stdin_and_enforces_timeout() {
+    let mut cat_cmd = Command::new("cat");
+    let out = run_with_timeout(&mut cat_cmd, Some(b"hello-stdin"), Duration::from_secs(2)).unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello-stdin");
+
+    let mut sleep_cmd = Command::new("sleep");
+    sleep_cmd.arg("5");
+    let err = run_with_timeout(&mut sleep_cmd, None, Duration::from_millis(120)).unwrap_err();
+    assert!(err.contains("timed out"));
+}
+
+#[test]
+fn path_lookup_and_private_lock_fallback() {
+    assert!(command_exists_in_path("sh"));
+    assert!(!command_exists_in_path(
+        "definitely_nonexistent_vpn_binary_xyz"
+    ));
+
+    let fallback = resolve_lock_path(None);
+    assert!(!fallback.starts_with("/tmp"));
+    assert!(fallback.ends_with("tray.lock"));
 }

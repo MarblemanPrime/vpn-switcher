@@ -1,13 +1,16 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
+static SESSION_CONN: OnceLock<Option<Connection>> = OnceLock::new();
+
 pub fn send_notification(summary: &str, body: &str, icon: &str) {
-    let Ok(conn) = Connection::session() else {
+    let Some(conn) = SESSION_CONN.get_or_init(|| Connection::session().ok()) else {
         return;
     };
     let Ok(proxy) = zbus::blocking::Proxy::new(
-        &conn,
+        conn,
         "org.freedesktop.Notifications",
         "/org/freedesktop/Notifications",
         "org.freedesktop.Notifications",

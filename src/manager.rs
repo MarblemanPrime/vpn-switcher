@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::proton::{ProtonBackend, SystemProtonBackend};
-use crate::state::StateStore;
+use crate::state::{StateStore, is_valid_server_name};
 use crate::warp::{SystemWarpBackend, WarpBackend, WarpState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -168,7 +168,7 @@ impl VpnManager {
     fn resolve_target_proton_server(&self, explicit_server: Option<&str>) -> Option<String> {
         if let Some(srv) = explicit_server {
             let trimmed = srv.trim();
-            if !trimmed.is_empty() {
+            if is_valid_server_name(trimmed) {
                 return Some(trimmed.to_string());
             }
         }
@@ -190,63 +190,79 @@ impl VpnManager {
         };
 
         self.set_switching(true, "Switching to Cloudflare WARP...");
-        self.emit_status(self.get_status());
+        let initial = self.get_status();
+        self.emit_status(initial.clone());
 
-        let result = (|| {
-            if let Some(active_proton) = self.proton.get_active_server() {
-                let _ = self
-                    .state_store
-                    .record_proton_server(&active_proton, Some("proton"));
-                if let Err(err) = self.proton.disconnect(Duration::from_secs(15)) {
-                    return SwitchResult {
-                        ok: false,
-                        target: "warp",
-                        server: None,
-                        message: err,
-                        fallback: false,
-                    };
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
-
-            if self.warp.get_status() == WarpState::Connected {
-                let _ = self.state_store.set_last_active_vpn(Some("warp"));
-                return SwitchResult {
-                    ok: true,
-                    target: "warp",
-                    server: None,
-                    message: "Cloudflare WARP is already connected.".to_string(),
-                    fallback: false,
-                };
-            }
-
-            match self.warp.connect(Duration::from_secs(15)) {
-                Ok(msg) => {
-                    let _ = self.state_store.set_last_active_vpn(Some("warp"));
-                    SwitchResult {
-                        ok: true,
-                        target: "warp",
-                        server: None,
-                        message: msg,
-                        fallback: false,
-                    }
-                }
-                Err(err) => SwitchResult {
-                    ok: false,
-                    target: "warp",
-                    server: None,
-                    message: err,
-                    fallback: false,
-                },
-            }
-        })();
+        let result = self.run_switch_to_warp(&initial);
 
         self.set_switching(false, "");
         self.emit_status(self.get_status());
         result
     }
 
+    fn run_switch_to_warp(&self, initial: &VpnStatus) -> SwitchResult {
+        if let Some(ref active_proton) = initial.proton_server {
+            let _ = self
+                .state_store
+                .record_proton_server(active_proton, Some("proton"));
+            if let Err(err) = self.proton.disconnect(Duration::from_secs(15)) {
+                return SwitchResult {
+                    ok: false,
+                    target: "warp",
+                    server: None,
+                    message: err,
+                    fallback: false,
+                };
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+
+        if initial.warp_state == WarpState::Connected {
+            let _ = self.state_store.set_last_active_vpn(Some("warp"));
+            return SwitchResult {
+                ok: true,
+                target: "warp",
+                server: None,
+                message: "Cloudflare WARP is already connected.".to_string(),
+                fallback: false,
+            };
+        }
+
+        match self.warp.connect(Duration::from_secs(15)) {
+            Ok(msg) => {
+                let _ = self.state_store.set_last_active_vpn(Some("warp"));
+                SwitchResult {
+                    ok: true,
+                    target: "warp",
+                    server: None,
+                    message: msg,
+                    fallback: false,
+                }
+            }
+            Err(err) => SwitchResult {
+                ok: false,
+                target: "warp",
+                server: None,
+                message: err,
+                fallback: false,
+            },
+        }
+    }
+
     pub fn switch_to_proton(&self, server_name: Option<&str>) -> SwitchResult {
+        if let Some(raw) = server_name {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !is_valid_server_name(trimmed) {
+                return SwitchResult {
+                    ok: false,
+                    target: "proton",
+                    server: None,
+                    message: format!("Invalid ProtonVPN server name: {trimmed}"),
+                    fallback: false,
+                };
+            }
+        }
+
         let Ok(_guard) = self.switch_lock.try_lock() else {
             return SwitchResult {
                 ok: false,
@@ -260,70 +276,76 @@ impl VpnManager {
         let target_server = self.resolve_target_proton_server(server_name);
         let label = target_server.as_deref().unwrap_or("Fastest");
         self.set_switching(true, format!("Switching to ProtonVPN ({label})..."));
+        let initial = self.get_status();
+        self.emit_status(initial.clone());
+
+        let result = self.run_switch_to_proton(&initial, target_server);
+
+        self.set_switching(false, "");
         self.emit_status(self.get_status());
+        result
+    }
 
-        let result = (|| {
-            if self.warp.get_status().is_active() {
-                if let Err(err) = self.warp.disconnect(Duration::from_secs(10)) {
-                    return SwitchResult {
-                        ok: false,
-                        target: "proton",
-                        server: target_server.clone(),
-                        message: err,
-                        fallback: false,
-                    };
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
-
-            if let Some(active_proton) = self.proton.get_active_server()
-                && (target_server.is_none()
-                    || target_server.as_deref() == Some(active_proton.as_str()))
-            {
-                let _ = self
-                    .state_store
-                    .record_proton_server(&active_proton, Some("proton"));
+    fn run_switch_to_proton(
+        &self,
+        initial: &VpnStatus,
+        target_server: Option<String>,
+    ) -> SwitchResult {
+        if initial.warp_state.is_active() {
+            if let Err(err) = self.warp.disconnect(Duration::from_secs(10)) {
                 return SwitchResult {
-                    ok: true,
-                    target: "proton",
-                    server: Some(active_proton.clone()),
-                    message: format!("ProtonVPN ({active_proton}) is already connected."),
-                    fallback: false,
-                };
-            }
-
-            match self
-                .proton
-                .connect(target_server.as_deref(), Duration::from_secs(35))
-            {
-                Ok(outcome) => {
-                    let recorded = outcome.server.clone().or_else(|| target_server.clone());
-                    if let Some(ref srv) = recorded {
-                        let _ = self.state_store.record_proton_server(srv, Some("proton"));
-                    } else {
-                        let _ = self.state_store.set_last_active_vpn(Some("proton"));
-                    }
-                    SwitchResult {
-                        ok: true,
-                        target: "proton",
-                        server: outcome.server,
-                        message: outcome.message,
-                        fallback: outcome.fallback,
-                    }
-                }
-                Err(err) => SwitchResult {
                     ok: false,
                     target: "proton",
                     server: target_server,
                     message: err,
                     fallback: false,
-                },
+                };
             }
-        })();
+            thread::sleep(Duration::from_millis(500));
+        }
 
-        self.set_switching(false, "");
-        self.emit_status(self.get_status());
-        result
+        if let Some(ref active_proton) = initial.proton_server
+            && (target_server.is_none() || target_server.as_deref() == Some(active_proton.as_str()))
+        {
+            let _ = self
+                .state_store
+                .record_proton_server(active_proton, Some("proton"));
+            return SwitchResult {
+                ok: true,
+                target: "proton",
+                server: Some(active_proton.clone()),
+                message: format!("ProtonVPN ({active_proton}) is already connected."),
+                fallback: false,
+            };
+        }
+
+        match self
+            .proton
+            .connect(target_server.as_deref(), Duration::from_secs(35))
+        {
+            Ok(outcome) => {
+                let recorded = outcome.server.clone().or(target_server);
+                if let Some(ref srv) = recorded {
+                    let _ = self.state_store.record_proton_server(srv, Some("proton"));
+                } else {
+                    let _ = self.state_store.set_last_active_vpn(Some("proton"));
+                }
+                SwitchResult {
+                    ok: true,
+                    target: "proton",
+                    server: outcome.server,
+                    message: outcome.message,
+                    fallback: outcome.fallback,
+                }
+            }
+            Err(err) => SwitchResult {
+                ok: false,
+                target: "proton",
+                server: target_server,
+                message: err,
+                fallback: false,
+            },
+        }
     }
 
     pub fn toggle(&self) -> SwitchResult {
@@ -352,18 +374,19 @@ impl VpnManager {
         };
 
         self.set_switching(true, "Disconnecting VPNs...");
-        self.emit_status(self.get_status());
+        let initial = self.get_status();
+        self.emit_status(initial.clone());
 
         let result = {
             let mut errors = Vec::new();
-            if let Some(active_proton) = self.proton.get_active_server() {
-                let _ = self.state_store.record_proton_server(&active_proton, None);
+            if let Some(ref active_proton) = initial.proton_server {
+                let _ = self.state_store.record_proton_server(active_proton, None);
                 if let Err(err) = self.proton.disconnect(Duration::from_secs(15)) {
                     errors.push(err);
                 }
             }
 
-            if self.warp.get_status().is_active()
+            if initial.warp_state.is_active()
                 && let Err(err) = self.warp.disconnect(Duration::from_secs(10))
             {
                 errors.push(err);

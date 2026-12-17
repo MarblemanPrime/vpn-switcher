@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::process::run_with_timeout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,19 +55,17 @@ impl SystemWarpBackend {
         }
     }
 
-    fn run_warp(&self, args: &[&str]) -> Result<std::process::Output, String> {
-        Command::new(&self.warp_bin)
-            .arg("--accept-tos")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
+    fn run_warp(&self, args: &[&str], timeout: Duration) -> Result<Output, String> {
+        let mut cmd = Command::new(&self.warp_bin);
+        cmd.arg("--accept-tos").args(args);
+        run_with_timeout(&mut cmd, None, timeout)
             .map_err(|e| format!("Failed to run `{}`: {e}", self.warp_bin))
     }
 }
 
 impl WarpBackend for SystemWarpBackend {
     fn get_status(&self) -> WarpState {
-        let Ok(out) = self.run_warp(&["--json", "status"]) else {
+        let Ok(out) = self.run_warp(&["--json", "status"], Duration::from_secs(5)) else {
             return WarpState::Error;
         };
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -78,7 +78,7 @@ impl WarpBackend for SystemWarpBackend {
         }
         // Fallback for older warp-cli without --json
         if !out.status.success()
-            && let Ok(plain) = self.run_warp(&["status"])
+            && let Ok(plain) = self.run_warp(&["status"], Duration::from_secs(5))
         {
             return parse_warp_status_output(&String::from_utf8_lossy(&plain.stdout));
         }
@@ -86,7 +86,7 @@ impl WarpBackend for SystemWarpBackend {
     }
 
     fn connect(&self, timeout: Duration) -> Result<String, String> {
-        let out = self.run_warp(&["connect"])?;
+        let out = self.run_warp(&["connect"], Duration::from_secs(10))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let msg = if err.trim().is_empty() {
@@ -113,7 +113,7 @@ impl WarpBackend for SystemWarpBackend {
     }
 
     fn disconnect(&self, timeout: Duration) -> Result<String, String> {
-        let out = self.run_warp(&["disconnect"])?;
+        let out = self.run_warp(&["disconnect"], Duration::from_secs(10))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let msg = if err.trim().is_empty() {

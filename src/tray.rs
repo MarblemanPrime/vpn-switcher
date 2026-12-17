@@ -2,10 +2,11 @@ use anyhow::{Context, Result, bail};
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, ToolTip, Tray};
-use std::fs::{self, File, OpenOptions};
-use std::sync::Arc;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -278,12 +279,14 @@ impl InstanceLock {
         let path = runtime_lock_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
         }
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .open(&path)
             .with_context(|| format!("failed to open lock file {}", path.display()))?;
         if file.try_lock().is_err() {
@@ -293,11 +296,32 @@ impl InstanceLock {
     }
 }
 
+fn update_tray_if_changed(
+    handle: &ksni::blocking::Handle<VpnTray>,
+    last_status: &Mutex<VpnStatus>,
+    next_status: VpnStatus,
+) {
+    let mut changed = true;
+    if let Ok(mut guard) = last_status.lock() {
+        if *guard == next_status {
+            changed = false;
+        } else {
+            *guard = next_status.clone();
+        }
+    }
+    if changed {
+        let _ = handle.update(|tray: &mut VpnTray| {
+            tray.status = next_status;
+        });
+    }
+}
+
 pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()> {
     let _lock = InstanceLock::acquire()?;
     let (tx, rx) = mpsc::channel::<TrayCommand>();
 
     let initial_status = manager.get_status();
+    let last_status = Arc::new(Mutex::new(initial_status.clone()));
     let tray = VpnTray::new(initial_status, tx.clone());
     let handle = tray
         .assume_sni_available(true)
@@ -305,72 +329,107 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
         .context("failed to register StatusNotifierItem tray service")?;
 
     let handle_cb = handle.clone();
+    let last_cb = Arc::clone(&last_status);
     manager.set_on_status_change(Arc::new(move |status| {
-        let _ = handle_cb.update(|tray: &mut VpnTray| {
-            tray.status = status;
-        });
+        update_tray_if_changed(&handle_cb, &last_cb, status);
     }));
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_sig = Arc::clone(&stop);
+    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_sig = Arc::clone(&stop_signal);
     let tx_sig = tx.clone();
     let _ = ctrlc::set_handler(move || {
-        stop_sig.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*stop_sig;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
         let _ = tx_sig.send(TrayCommand::Quit);
     });
 
     let poll_secs = poll_interval_secs.max(1);
-    let stop_poll = Arc::clone(&stop);
+    let stop_poll = Arc::clone(&stop_signal);
+    let busy = Arc::new(AtomicBool::new(false));
+    let busy_poll = Arc::clone(&busy);
     let tx_poll = tx;
     let poll_thread = thread::spawn(move || {
-        let step = Duration::from_millis(250);
-        let steps = (poll_secs * 1000) / 250;
-        while !stop_poll.load(Ordering::SeqCst) {
-            for _ in 0..steps {
-                if stop_poll.load(Ordering::SeqCst) {
-                    return;
-                }
-                thread::sleep(step);
+        let (lock, cvar) = &*stop_poll;
+        let interval = Duration::from_secs(poll_secs);
+        let Ok(mut stopped) = lock.lock() else {
+            return;
+        };
+        while !*stopped {
+            let (next_guard, _timeout) = match cvar.wait_timeout(stopped, interval) {
+                Ok(res) => res,
+                Err(_) => return,
+            };
+            stopped = next_guard;
+            if *stopped {
+                return;
             }
-            if !stop_poll.load(Ordering::SeqCst) {
+            if !busy_poll.load(Ordering::SeqCst) {
                 let _ = tx_poll.send(TrayCommand::Refresh);
             }
         }
     });
 
+    let mut active_worker: Option<thread::JoinHandle<()>> = None;
+
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            TrayCommand::Toggle => {
-                let res = manager.toggle();
-                notify_switch(&res);
-            }
-            TrayCommand::SwitchToWarp => {
-                let res = manager.switch_to_warp();
-                notify_switch(&res);
-            }
-            TrayCommand::SwitchToProton(srv) => {
-                let res = manager.switch_to_proton(srv.as_deref());
-                notify_switch(&res);
-            }
-            TrayCommand::DisconnectAll => {
-                let res = manager.disconnect_all();
-                notify_switch(&res);
+            TrayCommand::Toggle
+            | TrayCommand::SwitchToWarp
+            | TrayCommand::SwitchToProton(_)
+            | TrayCommand::DisconnectAll => {
+                if busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Some(prev) = active_worker.take() {
+                    let _ = prev.join();
+                }
+                let mgr = Arc::clone(&manager);
+                let busy_flag = Arc::clone(&busy);
+                active_worker = Some(thread::spawn(move || {
+                    let res = match cmd {
+                        TrayCommand::Toggle => mgr.toggle(),
+                        TrayCommand::SwitchToWarp => mgr.switch_to_warp(),
+                        TrayCommand::SwitchToProton(srv) => mgr.switch_to_proton(srv.as_deref()),
+                        TrayCommand::DisconnectAll => mgr.disconnect_all(),
+                        _ => unreachable!(),
+                    };
+                    busy_flag.store(false, Ordering::SeqCst);
+                    notify_switch(&res);
+                }));
             }
             TrayCommand::Refresh => {
+                if busy.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let status = manager.get_status();
-                let _ = handle.update(|tray: &mut VpnTray| {
-                    tray.status = status;
-                });
+                update_tray_if_changed(&handle, &last_status, status);
             }
             TrayCommand::Quit => {
-                stop.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*stop_signal;
+                if let Ok(mut stopped) = lock.lock() {
+                    *stopped = true;
+                    cvar.notify_all();
+                }
                 break;
             }
         }
     }
 
-    stop.store(true, Ordering::SeqCst);
+    let (lock, cvar) = &*stop_signal;
+    if let Ok(mut stopped) = lock.lock() {
+        *stopped = true;
+        cvar.notify_all();
+    }
     let _ = poll_thread.join();
+    if let Some(worker) = active_worker {
+        let _ = worker.join();
+    }
     handle.shutdown().wait();
     Ok(())
 }

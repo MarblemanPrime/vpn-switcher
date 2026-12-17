@@ -1,18 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
+use crate::process::{command_exists_in_path, run_with_timeout};
 use crate::state::{
-    default_proton_persistence_paths, default_proton_recents_paths,
+    default_proton_persistence_paths, default_proton_recents_paths, is_valid_server_name,
     read_proton_persisted_server_from_paths, read_proton_recents_server_from_paths,
 };
 
 pub const JSON_SENTINEL: &str = "__VPN_SWITCHER_JSON__:";
 const PROTON_FLATPAK_ID: &str = "com.protonvpn.www";
+const QUICK_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PROTON_PYTHON_HELPER: &str = r##"
 import asyncio
@@ -192,12 +195,13 @@ pub trait ProtonBackend: Send + Sync {
     ) -> Result<ProtonConnectOutcome, String>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SystemProtonBackend {
     nmcli_bin: String,
     python_bin: String,
     snap_bin: String,
     flatpak_bin: String,
+    cached_install_kind: OnceLock<ProtonInstallKind>,
 }
 
 impl Default for SystemProtonBackend {
@@ -207,45 +211,52 @@ impl Default for SystemProtonBackend {
             python_bin: "python3".to_string(),
             snap_bin: "snap".to_string(),
             flatpak_bin: "flatpak".to_string(),
+            cached_install_kind: OnceLock::new(),
         }
     }
 }
 
 impl SystemProtonBackend {
     fn command_succeeds(&self, bin: &str, args: &[&str]) -> bool {
-        Command::new(bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        run_with_timeout(&mut cmd, None, QUICK_CMD_TIMEOUT).is_ok_and(|out| out.status.success())
     }
 
-    fn command_exists(&self, bin: &str) -> bool {
-        Command::new("sh")
-            .args([
-                "-c",
-                &format!("command -v {} >/dev/null 2>&1", shell_quote(bin)),
-            ])
-            .stdin(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+    fn probe_install_kind(&self) -> ProtonInstallKind {
+        if command_exists_in_path(&self.python_bin)
+            && self.command_succeeds(&self.python_bin, &["-c", "import proton.vpn.core.api"])
+        {
+            return ProtonInstallKind::NativePythonApi;
+        }
+        if Path::new("/snap/proton-vpn/current").exists()
+            || (command_exists_in_path(&self.snap_bin)
+                && self.command_succeeds(&self.snap_bin, &["list", "proton-vpn"]))
+        {
+            return ProtonInstallKind::SnapPythonApi;
+        }
+        if command_exists_in_path(&self.flatpak_bin)
+            && self.command_succeeds(&self.flatpak_bin, &["info", PROTON_FLATPAK_ID])
+        {
+            return ProtonInstallKind::FlatpakPythonApi;
+        }
+        if command_exists_in_path("protonvpn-cli") || command_exists_in_path("protonvpn") {
+            return ProtonInstallKind::ProtonVpnCli;
+        }
+        ProtonInstallKind::NmcliDirect
     }
 
     fn active_nmcli_connection_name(&self) -> Option<String> {
-        let out = Command::new(&self.nmcli_bin)
-            .args([
-                "-t",
-                "-f",
-                "NAME,TYPE,DEVICE,STATE",
-                "connection",
-                "show",
-                "--active",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
+        let mut cmd = Command::new(&self.nmcli_bin);
+        cmd.args([
+            "-t",
+            "-f",
+            "NAME,TYPE,DEVICE,STATE",
+            "connection",
+            "show",
+            "--active",
+        ]);
+        let out = run_with_timeout(&mut cmd, None, QUICK_CMD_TIMEOUT).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -336,11 +347,11 @@ impl SystemProtonBackend {
         kind: ProtonInstallKind,
         action: &str,
         server_name: Option<&str>,
+        timeout: Duration,
     ) -> Result<HelperResponse, String> {
         let mut inner = format!(
-            "{} -c {} {}",
+            "{} - {}",
             shell_quote(&self.python_bin),
-            shell_quote(PROTON_PYTHON_HELPER),
             shell_quote(action)
         );
         if let Some(srv) = server_name {
@@ -348,25 +359,27 @@ impl SystemProtonBackend {
             inner.push_str(&shell_quote(srv));
         }
 
-        let out = match kind {
-            ProtonInstallKind::NativePythonApi => Command::new(&self.python_bin)
-                .arg("-c")
-                .arg(PROTON_PYTHON_HELPER)
-                .arg(action)
-                .args(server_name)
-                .stdin(Stdio::null())
-                .output(),
-            ProtonInstallKind::SnapPythonApi => Command::new(&self.snap_bin)
-                .args(["run", "--shell", "proton-vpn", "-c", &inner])
-                .stdin(Stdio::null())
-                .output(),
-            ProtonInstallKind::FlatpakPythonApi => Command::new(&self.flatpak_bin)
-                .args(["run", "--command=sh", PROTON_FLATPAK_ID, "-c", &inner])
-                .stdin(Stdio::null())
-                .output(),
+        let mut cmd = match kind {
+            ProtonInstallKind::NativePythonApi => {
+                let mut c = Command::new(&self.python_bin);
+                c.arg("-").arg(action).args(server_name);
+                c
+            }
+            ProtonInstallKind::SnapPythonApi => {
+                let mut c = Command::new(&self.snap_bin);
+                c.args(["run", "--shell", "proton-vpn", "-c", &inner]);
+                c
+            }
+            ProtonInstallKind::FlatpakPythonApi => {
+                let mut c = Command::new(&self.flatpak_bin);
+                c.args(["run", "--command=sh", PROTON_FLATPAK_ID, "-c", &inner]);
+                c
+            }
             _ => return Err("Unsupported Python helper backend".to_string()),
-        }
-        .map_err(|e| format!("Failed to invoke ProtonVPN helper ({}): {e}", kind.as_str()))?;
+        };
+
+        let out = run_with_timeout(&mut cmd, Some(PROTON_PYTHON_HELPER.as_bytes()), timeout)
+            .map_err(|e| format!("Failed to invoke ProtonVPN helper ({}): {e}", kind.as_str()))?;
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         if let Some(json_str) = parse_sentinel_json(&stdout) {
@@ -388,11 +401,9 @@ impl SystemProtonBackend {
     }
 
     fn nmcli_saved_proton_profiles(&self) -> Vec<String> {
-        let Ok(out) = Command::new(&self.nmcli_bin)
-            .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
-            .stdin(Stdio::null())
-            .output()
-        else {
+        let mut cmd = Command::new(&self.nmcli_bin);
+        cmd.args(["-t", "-f", "NAME,TYPE", "connection", "show"]);
+        let Ok(out) = run_with_timeout(&mut cmd, None, QUICK_CMD_TIMEOUT) else {
             return Vec::new();
         };
         if !out.status.success() {
@@ -415,52 +426,39 @@ impl SystemProtonBackend {
 
 impl ProtonBackend for SystemProtonBackend {
     fn detect_install_kind(&self) -> ProtonInstallKind {
-        // 1. Native system ProtonVPN Python packages (Debian/Ubuntu/Fedora/Arch AUR)
-        if self.command_succeeds(&self.python_bin, &["-c", "import proton.vpn.core.api"]) {
-            return ProtonInstallKind::NativePythonApi;
-        }
-        // 2. Snap package (Ubuntu)
-        if Path::new("/snap/proton-vpn/current").exists()
-            || self.command_succeeds(&self.snap_bin, &["list", "proton-vpn"])
-        {
-            return ProtonInstallKind::SnapPythonApi;
-        }
-        // 3. Flatpak package
-        if self.command_succeeds(&self.flatpak_bin, &["info", PROTON_FLATPAK_ID]) {
-            return ProtonInstallKind::FlatpakPythonApi;
-        }
-        // 4. Legacy / standalone ProtonVPN CLI
-        if self.command_exists("protonvpn-cli") || self.command_exists("protonvpn") {
-            return ProtonInstallKind::ProtonVpnCli;
-        }
-        // 5. Generic NetworkManager WireGuard/OpenVPN fallback
-        ProtonInstallKind::NmcliDirect
+        *self
+            .cached_install_kind
+            .get_or_init(|| self.probe_install_kind())
     }
 
     fn get_active_server(&self) -> Option<String> {
-        let persistence =
-            read_proton_persisted_server_from_paths(&default_proton_persistence_paths());
-        if let Ok(out) = Command::new(&self.nmcli_bin)
-            .args([
-                "-t",
-                "-f",
-                "NAME,TYPE,DEVICE,STATE",
-                "connection",
-                "show",
-                "--active",
-            ])
-            .stdin(Stdio::null())
-            .output()
+        let mut cmd = Command::new(&self.nmcli_bin);
+        cmd.args([
+            "-t",
+            "-f",
+            "NAME,TYPE,DEVICE,STATE",
+            "connection",
+            "show",
+            "--active",
+        ]);
+        if let Ok(out) = run_with_timeout(&mut cmd, None, QUICK_CMD_TIMEOUT)
             && out.status.success()
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(srv) = parse_nmcli_proton_server(&stdout, persistence.as_deref()) {
-                return Some(srv);
+            if let Some(srv) = parse_nmcli_proton_server(&stdout, None) {
+                if srv != "ProtonVPN" {
+                    return Some(srv);
+                }
+                let persistence =
+                    read_proton_persisted_server_from_paths(&default_proton_persistence_paths());
+                return Some(persistence.unwrap_or(srv));
             }
         }
 
         // Distro-agnostic interface fallback (e.g., systemd-networkd or wg-quick without nmcli)
         if Path::new("/sys/class/net/proton0").exists() {
+            let persistence =
+                read_proton_persisted_server_from_paths(&default_proton_persistence_paths());
             return Some(persistence.unwrap_or_else(|| "ProtonVPN".to_string()));
         }
         None
@@ -485,7 +483,7 @@ impl ProtonBackend for SystemProtonBackend {
             ProtonInstallKind::NativePythonApi
             | ProtonInstallKind::SnapPythonApi
             | ProtonInstallKind::FlatpakPythonApi => {
-                let res = self.run_python_helper(kind, "disconnect", None)?;
+                let res = self.run_python_helper(kind, "disconnect", None, timeout)?;
                 if res.ok || self.get_active_server().is_none() {
                     return Ok("Disconnected ProtonVPN.".to_string());
                 }
@@ -494,15 +492,14 @@ impl ProtonBackend for SystemProtonBackend {
                     .unwrap_or_else(|| "Failed to disconnect ProtonVPN.".to_string()))
             }
             ProtonInstallKind::ProtonVpnCli => {
-                let bin = if self.command_exists("protonvpn-cli") {
+                let bin = if command_exists_in_path("protonvpn-cli") {
                     "protonvpn-cli"
                 } else {
                     "protonvpn"
                 };
-                let out = Command::new(bin)
-                    .arg("disconnect")
-                    .stdin(Stdio::null())
-                    .output()
+                let mut cmd = Command::new(bin);
+                cmd.arg("disconnect");
+                let out = run_with_timeout(&mut cmd, None, timeout)
                     .map_err(|e| format!("Failed to run `{bin} disconnect`: {e}"))?;
                 if out.status.success() || self.get_active_server().is_none() {
                     Ok("Disconnected ProtonVPN.".to_string())
@@ -512,10 +509,9 @@ impl ProtonBackend for SystemProtonBackend {
             }
             ProtonInstallKind::NmcliDirect => {
                 if let Some(conn_name) = self.active_nmcli_connection_name() {
-                    let out = Command::new(&self.nmcli_bin)
-                        .args(["connection", "down", &conn_name])
-                        .stdin(Stdio::null())
-                        .output()
+                    let mut cmd = Command::new(&self.nmcli_bin);
+                    cmd.args(["connection", "down", "--", &conn_name]);
+                    let out = run_with_timeout(&mut cmd, None, timeout)
                         .map_err(|e| format!("Failed to run nmcli connection down: {e}"))?;
                     if out.status.success() || self.get_active_server().is_none() {
                         return Ok("Disconnected ProtonVPN.".to_string());
@@ -530,14 +526,28 @@ impl ProtonBackend for SystemProtonBackend {
     fn connect(
         &self,
         server_name: Option<&str>,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<ProtonConnectOutcome, String> {
+        let validated_server = match server_name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if is_valid_server_name(trimmed) {
+                    Some(trimmed)
+                } else {
+                    return Err(format!("Invalid ProtonVPN server name: {trimmed}"));
+                }
+            }
+            None => None,
+        };
+
         let kind = self.detect_install_kind();
         match kind {
             ProtonInstallKind::NativePythonApi
             | ProtonInstallKind::SnapPythonApi
             | ProtonInstallKind::FlatpakPythonApi => {
-                let res = self.run_python_helper(kind, "connect", server_name)?;
+                let res = self.run_python_helper(kind, "connect", validated_server, timeout)?;
                 if !res.ok {
                     return Err(res
                         .error
@@ -546,7 +556,7 @@ impl ProtonBackend for SystemProtonBackend {
                 let connected_server = res
                     .server
                     .or_else(|| self.get_active_server())
-                    .or_else(|| server_name.map(ToString::to_string));
+                    .or_else(|| validated_server.map(ToString::to_string));
                 let message = match (res.fallback, connected_server.as_deref()) {
                     (true, Some(srv)) => format!("Last server unavailable; connected to {srv}."),
                     (_, Some(srv)) => format!("Connected to ProtonVPN ({srv})."),
@@ -559,21 +569,19 @@ impl ProtonBackend for SystemProtonBackend {
                 })
             }
             ProtonInstallKind::ProtonVpnCli => {
-                let bin = if self.command_exists("protonvpn-cli") {
+                let bin = if command_exists_in_path("protonvpn-cli") {
                     "protonvpn-cli"
                 } else {
                     "protonvpn"
                 };
                 let mut cmd = Command::new(bin);
                 cmd.arg("connect");
-                if let Some(srv) = server_name {
-                    cmd.arg(srv);
+                if let Some(srv) = validated_server {
+                    cmd.args(["--", srv]);
                 } else {
                     cmd.arg("-f");
                 }
-                let out = cmd
-                    .stdin(Stdio::null())
-                    .output()
+                let out = run_with_timeout(&mut cmd, None, timeout)
                     .map_err(|e| format!("Failed to run `{bin} connect`: {e}"))?;
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
@@ -581,7 +589,7 @@ impl ProtonBackend for SystemProtonBackend {
                 }
                 let connected = self
                     .get_active_server()
-                    .or_else(|| server_name.map(ToString::to_string));
+                    .or_else(|| validated_server.map(ToString::to_string));
                 let message = connected
                     .as_deref()
                     .map(|s| format!("Connected to ProtonVPN ({s})."))
@@ -594,7 +602,7 @@ impl ProtonBackend for SystemProtonBackend {
             }
             ProtonInstallKind::NmcliDirect => {
                 let profiles = self.nmcli_saved_proton_profiles();
-                let target_profile = if let Some(srv) = server_name {
+                let target_profile = if let Some(srv) = validated_server {
                     let desired = format!("ProtonVPN {srv}");
                     profiles
                         .iter()
@@ -610,10 +618,9 @@ impl ProtonBackend for SystemProtonBackend {
                             .to_string(),
                     );
                 };
-                let out = Command::new(&self.nmcli_bin)
-                    .args(["connection", "up", &profile])
-                    .stdin(Stdio::null())
-                    .output()
+                let mut cmd = Command::new(&self.nmcli_bin);
+                cmd.args(["connection", "up", "--", &profile]);
+                let out = run_with_timeout(&mut cmd, None, timeout)
                     .map_err(|e| format!("Failed to run nmcli connection up: {e}"))?;
                 if !out.status.success() {
                     return Err(format!(

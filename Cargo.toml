@@ -8,7 +8,7 @@ readme = "README.md"
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ctrlc = "3"
 dirs = "5"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io", "ayatana"] }
@@ -17,8 +17,10 @@ serde_json = "1"
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
+panic = "abort"
 strip = "symbols"
 
 [lints.rust]

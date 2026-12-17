@@ -1,13 +1,23 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::env;
-use std::fs::{self, Permissions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_RECENT_SERVERS: usize = 5;
+const MAX_JSON_FILE_BYTES: u64 = 256 * 1024;
+const MAX_SERVER_NAME_LEN: usize = 64;
+
+pub fn is_valid_server_name(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > MAX_SERVER_NAME_LEN || s.starts_with('-') {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'-' | b'_' | b'.'))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,19 +30,22 @@ pub struct SwitcherState {
 impl SwitcherState {
     pub fn normalized(mut self) -> Self {
         self.last_proton_server = self.last_proton_server.and_then(|s| {
-            let trimmed = s.trim().to_string();
-            if trimmed.is_empty() {
-                None
+            let trimmed = s.trim();
+            if is_valid_server_name(trimmed) {
+                Some(trimmed.to_string())
             } else {
-                Some(trimmed)
+                None
             }
         });
 
         let mut deduped = Vec::new();
         for entry in self.recent_proton_servers {
-            let trimmed = entry.trim().to_string();
-            if !trimmed.is_empty() && !deduped.contains(&trimmed) {
-                deduped.push(trimmed);
+            let trimmed = entry.trim();
+            if is_valid_server_name(trimmed) {
+                let owned = trimmed.to_string();
+                if !deduped.contains(&owned) {
+                    deduped.push(owned);
+                }
             }
         }
         if let Some(ref last) = self.last_proton_server
@@ -73,7 +86,7 @@ impl StateStore {
     }
 
     pub fn load(&self) -> SwitcherState {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
+        let Some(raw) = read_bounded_file(&self.path, MAX_JSON_FILE_BYTES) else {
             return SwitcherState::default();
         };
         serde_json::from_str::<SwitcherState>(&raw)
@@ -97,8 +110,11 @@ impl StateStore {
         let tmp_path = parent.join(format!(".state.{}.{}.tmp", std::process::id(), nanos));
 
         {
-            let mut file = fs::File::create(&tmp_path)?;
-            let _ = file.set_permissions(Permissions::from_mode(0o600));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
             file.write_all(payload.as_bytes())?;
             file.sync_all()?;
         }
@@ -115,13 +131,15 @@ impl StateStore {
         server_name: &str,
         active_vpn: Option<&str>,
     ) -> Result<SwitcherState> {
-        let cleaned = server_name.trim().to_string();
+        let cleaned = server_name.trim();
+        let valid_server = is_valid_server_name(cleaned);
         let mut state = self.load();
-        if !cleaned.is_empty() {
-            state.last_proton_server = Some(cleaned.clone());
-            let mut next = vec![cleaned.clone()];
+        if valid_server {
+            let owned = cleaned.to_string();
+            state.last_proton_server = Some(owned.clone());
+            let mut next = vec![owned.clone()];
             for existing in state.recent_proton_servers {
-                if existing != cleaned {
+                if existing != owned {
                     next.push(existing);
                 }
             }
@@ -130,7 +148,7 @@ impl StateStore {
         }
         if let Some(vpn) = active_vpn {
             state.last_active_vpn = Some(vpn.to_string());
-        } else if active_vpn.is_none() && cleaned.is_empty() {
+        } else if !valid_server {
             state.last_active_vpn = None;
         }
         state = state.normalized();
@@ -145,6 +163,13 @@ impl StateStore {
         self.save(&state)?;
         Ok(state)
     }
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(max_bytes).read_to_string(&mut buf).ok()?;
+    Some(buf)
 }
 
 pub fn default_state_path() -> PathBuf {
@@ -222,7 +247,7 @@ pub fn default_proton_recents_paths() -> Vec<PathBuf> {
 
 pub fn read_proton_persisted_server_from_paths(paths: &[PathBuf]) -> Option<String> {
     for path in paths {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(raw) = read_bounded_file(path, MAX_JSON_FILE_BYTES) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -234,7 +259,7 @@ pub fn read_proton_persisted_server_from_paths(paths: &[PathBuf]) -> Option<Stri
             .and_then(|v| v.as_str())
         {
             let trimmed = name.trim();
-            if !trimmed.is_empty() {
+            if is_valid_server_name(trimmed) {
                 return Some(trimmed.to_string());
             }
         }
@@ -244,7 +269,7 @@ pub fn read_proton_persisted_server_from_paths(paths: &[PathBuf]) -> Option<Stri
 
 pub fn read_proton_recents_server_from_paths(paths: &[PathBuf]) -> Option<String> {
     for path in paths {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(raw) = read_bounded_file(path, MAX_JSON_FILE_BYTES) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -265,13 +290,13 @@ pub fn read_proton_recents_server_from_paths(paths: &[PathBuf]) -> Option<String
         for item in items {
             if let Some(server) = item.get("server_name").and_then(|v| v.as_str()) {
                 let trimmed = server.trim();
-                if !trimmed.is_empty() {
+                if is_valid_server_name(trimmed) {
                     return Some(trimmed.to_string());
                 }
             }
             if let Some(country) = item.get("country").and_then(|v| v.as_str()) {
                 let trimmed = country.trim();
-                if !trimmed.is_empty() {
+                if is_valid_server_name(trimmed) {
                     return Some(trimmed.to_uppercase());
                 }
             }
@@ -280,10 +305,16 @@ pub fn read_proton_recents_server_from_paths(paths: &[PathBuf]) -> Option<String
     None
 }
 
-pub fn runtime_lock_path() -> PathBuf {
-    if let Some(runtime_dir) = dirs::runtime_dir() {
-        return runtime_dir.join("vpn-switcher.lock");
+pub fn resolve_lock_path(runtime_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = runtime_dir {
+        return dir.join("vpn-switcher.lock");
     }
-    let user = env::var("USER").unwrap_or_else(|_| "user".to_string());
-    PathBuf::from(format!("/tmp/vpn-switcher-{user}.lock"))
+    default_state_path()
+        .parent()
+        .map(|p| p.join("tray.lock"))
+        .unwrap_or_else(|| PathBuf::from(".vpn-switcher-tray.lock"))
+}
+
+pub fn runtime_lock_path() -> PathBuf {
+    resolve_lock_path(dirs::runtime_dir())
 }
