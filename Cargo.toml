@@ -20,3 +20,6 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "a
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
