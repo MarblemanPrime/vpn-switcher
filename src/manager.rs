@@ -137,6 +137,10 @@ impl VpnManager {
         self.proton.detect_install_kind().as_str()
     }
 
+    pub fn sync_proton_gui(&self) -> bool {
+        self.proton.sync_gui()
+    }
+
     fn emit_status(&self, status: VpnStatus) {
         let cb = self.on_status_change.lock().ok().and_then(|g| g.clone());
         if let Some(callback) = cb {

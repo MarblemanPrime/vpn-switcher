@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -172,6 +173,9 @@ pub struct ProtonConnectOutcome {
     pub fallback: bool,
 }
 
+#[derive(Debug, Deserialize, zbus::zvariant::Type)]
+struct DBusMenuNode(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
 #[derive(Debug, Clone, Deserialize)]
 struct HelperResponse {
     ok: bool,
@@ -193,6 +197,9 @@ pub trait ProtonBackend: Send + Sync {
         server_name: Option<&str>,
         timeout: Duration,
     ) -> Result<ProtonConnectOutcome, String>;
+    fn sync_gui(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -312,11 +319,13 @@ impl SystemProtonBackend {
             };
             let empty_props: Vec<&str> = Vec::new();
             let Ok((_rev, layout)) =
-                proxy.call::<_, _, (u32, OwnedValue)>("GetLayout", &(0_i32, -1_i32, empty_props))
+                proxy.call::<_, _, (u32, DBusMenuNode)>("GetLayout", &(0_i32, -1_i32, empty_props))
             else {
                 continue;
             };
-            if let Some(item_id) = find_dbus_disconnect_id(&layout) {
+            if let Some(item_id) =
+                find_dbus_menu_node_id(&layout, &["Disconnect", "Cancel Connection"])
+            {
                 let empty_data = zbus::zvariant::Value::from("");
                 if proxy
                     .call::<_, _, ()>("Event", &(item_id, "clicked", empty_data, 0_u32))
@@ -340,6 +349,120 @@ impl SystemProtonBackend {
             thread::sleep(Duration::from_millis(350));
         }
         self.get_active_server().is_none()
+    }
+
+    fn sync_proton_gui_if_desynced(&self, kind: ProtonInstallKind) -> bool {
+        let Ok(conn) = Connection::session() else {
+            return false;
+        };
+        let Ok(dbus_proxy) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+            return false;
+        };
+        let Ok(names) = dbus_proxy.list_names() else {
+            return false;
+        };
+        let targets: Vec<String> = names
+            .into_iter()
+            .map(|n| n.as_str().to_string())
+            .filter(|n| n.starts_with("org.kde.StatusNotifierItem-proton.vpn.app.gtk-"))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+
+        let mut quit_bus: Option<String> = None;
+
+        for bus_name in targets {
+            let Ok(proxy) = zbus::blocking::Proxy::new(
+                &conn,
+                bus_name.as_str(),
+                "/MenuBar",
+                "com.canonical.dbusmenu",
+            ) else {
+                continue;
+            };
+            let empty_props: Vec<&str> = Vec::new();
+            let Ok((_rev, layout)) =
+                proxy.call::<_, _, (u32, DBusMenuNode)>("GetLayout", &(0_i32, -1_i32, empty_props))
+            else {
+                continue;
+            };
+            if find_dbus_menu_node_id(&layout, &["Disconnect", "Cancel Connection"]).is_some() {
+                return false;
+            }
+            if let Some(item_id) = find_dbus_menu_node_id(&layout, &["Quit"]) {
+                let empty_data = zbus::zvariant::Value::from("");
+                if proxy
+                    .call::<_, _, ()>("Event", &(item_id, "clicked", empty_data, 0_u32))
+                    .is_ok()
+                {
+                    drop(proxy);
+                    quit_bus = Some(bus_name);
+                    break;
+                }
+            }
+        }
+
+        let Some(bus_name) = quit_bus else {
+            return false;
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(cur_names) = dbus_proxy.list_names()
+                && !cur_names.iter().any(|n| n.as_str() == bus_name)
+            {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        if !exited {
+            return false;
+        }
+
+        let launch_argv: Vec<&str> = match kind {
+            ProtonInstallKind::SnapPythonApi => {
+                vec![
+                    self.snap_bin.as_str(),
+                    "run",
+                    "proton-vpn",
+                    "--start-minimized",
+                ]
+            }
+            ProtonInstallKind::NativePythonApi if command_exists_in_path("protonvpn-app") => {
+                vec!["protonvpn-app", "--start-minimized"]
+            }
+            ProtonInstallKind::FlatpakPythonApi => {
+                vec![
+                    self.flatpak_bin.as_str(),
+                    "run",
+                    PROTON_FLATPAK_ID,
+                    "--start-minimized",
+                ]
+            }
+            _ => return false,
+        };
+
+        if command_exists_in_path("systemd-run") {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(["--user", "--collect", "--no-block", "--"]);
+            cmd.args(&launch_argv);
+            return run_with_timeout(&mut cmd, None, QUICK_CMD_TIMEOUT)
+                .is_ok_and(|out| out.status.success());
+        }
+
+        let Some((bin, args)) = launch_argv.split_first() else {
+            return false;
+        };
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
 
     fn run_python_helper(
@@ -562,6 +685,7 @@ impl ProtonBackend for SystemProtonBackend {
                     (_, Some(srv)) => format!("Connected to ProtonVPN ({srv})."),
                     (_, None) => "Connected to ProtonVPN.".to_string(),
                 };
+                self.sync_proton_gui_if_desynced(kind);
                 Ok(ProtonConnectOutcome {
                     server: connected_server,
                     message,
@@ -643,6 +767,13 @@ impl ProtonBackend for SystemProtonBackend {
             }
         }
     }
+
+    fn sync_gui(&self) -> bool {
+        if self.get_active_server().is_none() {
+            return false;
+        }
+        self.sync_proton_gui_if_desynced(self.detect_install_kind())
+    }
 }
 
 pub fn split_nmcli_terse_line(line: &str) -> Vec<String> {
@@ -706,12 +837,47 @@ pub fn parse_sentinel_json(stdout: &str) -> Option<String> {
     None
 }
 
-fn find_dbus_disconnect_id(node: &zbus::zvariant::Value<'_>) -> Option<i32> {
-    let mut current = node;
-    while let zbus::zvariant::Value::Value(inner) = current {
-        current = inner;
+fn find_dbus_menu_node_id(node: &DBusMenuNode, labels: &[&str]) -> Option<i32> {
+    let mut label = String::new();
+    let mut enabled = true;
+    let mut visible = true;
+    if let Some(val) = node.1.get("label")
+        && let Ok(s) = val.downcast_ref::<&str>()
+    {
+        label = s.replace('_', "");
     }
-    let zbus::zvariant::Value::Structure(structure) = current else {
+    if let Some(val) = node.1.get("enabled")
+        && let Ok(b) = val.downcast_ref::<bool>()
+    {
+        enabled = b;
+    }
+    if let Some(val) = node.1.get("visible")
+        && let Ok(b) = val.downcast_ref::<bool>()
+    {
+        visible = b;
+    }
+    let trimmed = label.trim();
+    if enabled && visible && labels.contains(&trimmed) {
+        return Some(node.0);
+    }
+
+    for child in &node.2 {
+        if let Some(found) = find_dbus_menu_item_id(child, labels) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn unwrap_variant<'a>(mut val: &'a zbus::zvariant::Value<'a>) -> &'a zbus::zvariant::Value<'a> {
+    while let zbus::zvariant::Value::Value(inner) = val {
+        val = inner;
+    }
+    val
+}
+
+fn find_dbus_menu_item_id(node: &zbus::zvariant::Value<'_>, labels: &[&str]) -> Option<i32> {
+    let zbus::zvariant::Value::Structure(structure) = unwrap_variant(node) else {
         return None;
     };
     let fields = structure.fields();
@@ -720,41 +886,43 @@ fn find_dbus_disconnect_id(node: &zbus::zvariant::Value<'_>) -> Option<i32> {
     }
     let item_id = fields[0].downcast_ref::<i32>().ok()?;
 
-    if let zbus::zvariant::Value::Dict(props) = &fields[1] {
+    if let zbus::zvariant::Value::Dict(props) = unwrap_variant(&fields[1]) {
         let mut label = String::new();
         let mut enabled = true;
         let mut visible = true;
         for (k, v) in props.iter() {
-            let Ok(key) = k.downcast_ref::<&str>() else {
+            let Ok(key) = unwrap_variant(k).downcast_ref::<&str>() else {
                 continue;
             };
+            let val = unwrap_variant(v);
             match key {
                 "label" => {
-                    if let Ok(val) = v.downcast_ref::<&str>() {
-                        label = val.replace('_', "");
+                    if let Ok(s) = val.downcast_ref::<&str>() {
+                        label = s.replace('_', "");
                     }
                 }
                 "enabled" => {
-                    if let Ok(val) = v.downcast_ref::<bool>() {
-                        enabled = val;
+                    if let Ok(b) = val.downcast_ref::<bool>() {
+                        enabled = b;
                     }
                 }
                 "visible" => {
-                    if let Ok(val) = v.downcast_ref::<bool>() {
-                        visible = val;
+                    if let Ok(b) = val.downcast_ref::<bool>() {
+                        visible = b;
                     }
                 }
                 _ => {}
             }
         }
-        if enabled && visible && matches!(label.trim(), "Disconnect" | "Cancel Connection") {
+        let trimmed = label.trim();
+        if enabled && visible && labels.contains(&trimmed) {
             return Some(item_id);
         }
     }
 
-    if let zbus::zvariant::Value::Array(children) = &fields[2] {
+    if let zbus::zvariant::Value::Array(children) = unwrap_variant(&fields[2]) {
         for child in children.iter() {
-            if let Some(found) = find_dbus_disconnect_id(child) {
+            if let Some(found) = find_dbus_menu_item_id(child, labels) {
                 return Some(found);
             }
         }

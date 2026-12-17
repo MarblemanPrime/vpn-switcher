@@ -370,6 +370,11 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
         update_tray_if_changed(&handle_cb, &last_cb, status);
     }));
 
+    let mgr_sync = Arc::clone(&manager);
+    thread::spawn(move || {
+        mgr_sync.sync_proton_gui();
+    });
+
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_sig = Arc::clone(&stop_signal);
     let tx_sig = tx.clone();

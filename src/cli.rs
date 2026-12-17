@@ -69,6 +69,8 @@ pub enum Commands {
     },
     /// Show auto-detected ProtonVPN installation backend on this Linux system.
     Detect,
+    /// Re-sync a desynchronized ProtonVPN GUI app with an already-active tunnel.
+    Sync,
 }
 
 #[derive(Debug, Subcommand)]
@@ -166,6 +168,15 @@ pub fn run() -> Result<ExitCode> {
                 "ProtonVPN backend: {}",
                 manager.detect_proton_install_kind()
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Sync => {
+            let manager = VpnManager::default();
+            if manager.sync_proton_gui() {
+                println!("Synced ProtonVPN GUI with active tunnel.");
+            } else {
+                println!("ProtonVPN GUI already in sync (or not running).");
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
