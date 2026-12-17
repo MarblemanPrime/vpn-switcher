@@ -11,7 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::icons::{IconState, icon_for};
+use crate::ipc::start_control_service;
 use crate::manager::{ActiveVpn, VpnManager, VpnStatus};
+use crate::nm::spawn_network_event_watcher;
 use crate::notify::{notify_switch, send_notification};
 use crate::shortcut::{
     DEFAULT_SHORTCUT, ShortcutSpec, disable_shortcut, enable_shortcut, shortcut_status,
@@ -375,6 +377,8 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
         mgr_sync.sync_proton_gui();
     });
 
+    let _control_conn = start_control_service(tx.clone());
+
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_sig = Arc::clone(&stop_signal);
     let tx_sig = tx.clone();
@@ -390,6 +394,14 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
     let poll_secs = poll_interval_secs.max(1);
     let stop_poll = Arc::clone(&stop_signal);
     let busy = Arc::new(AtomicBool::new(false));
+    let busy_net = Arc::clone(&busy);
+    let tx_net = tx.clone();
+    spawn_network_event_watcher(Arc::clone(&stop_signal), move || {
+        if !busy_net.load(Ordering::SeqCst) {
+            let _ = tx_net.send(TrayCommand::Refresh(false));
+        }
+    });
+
     let busy_poll = Arc::clone(&busy);
     let tx_poll = tx;
     let poll_thread = thread::spawn(move || {

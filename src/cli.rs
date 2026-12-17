@@ -3,13 +3,19 @@ use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use crate::ipc::{
+    try_remote_disconnect, try_remote_proton, try_remote_refresh, try_remote_toggle,
+    try_remote_warp,
+};
 use crate::manager::{SwitchResult, VpnManager};
 use crate::notify::{notify_switch, send_notification};
 use crate::shortcut::{
     DEFAULT_SHORTCUT, ShortcutSpec, disable_shortcut, enable_shortcut, shortcut_status,
 };
-use crate::state::StateStore;
+use crate::state::{StateStore, is_valid_server_name};
 use crate::tray::run_tray;
+
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,8 +32,8 @@ pub struct Cli {
 pub enum Commands {
     /// Run the system tray selector (default).
     Tray {
-        /// Status polling interval in seconds.
-        #[arg(long, default_value_t = 3)]
+        /// Fallback status polling interval in seconds (events trigger immediate refreshes).
+        #[arg(long, default_value_t = DEFAULT_POLL_INTERVAL_SECS)]
         poll_interval: u64,
     },
     /// Show current VPN status.
@@ -38,27 +44,27 @@ pub enum Commands {
     },
     /// Switch between Cloudflare WARP and your last ProtonVPN server.
     Toggle {
-        /// Send a desktop notification with the switch result.
+        /// Send a desktop notification (and delegate to running tray daemon when available).
         #[arg(long)]
         notify: bool,
     },
     /// Switch to Cloudflare WARP.
     Warp {
-        /// Send a desktop notification with the switch result.
+        /// Send a desktop notification (and delegate to running tray daemon when available).
         #[arg(long)]
         notify: bool,
     },
     /// Switch to ProtonVPN (last server or specified server/country).
     Proton {
-        /// Optional server name (e.g. FR#185) or 2-letter country code.
+        /// Optional server name (e.g. FR#197) or 2-letter country code.
         server: Option<String>,
-        /// Send a desktop notification with the switch result.
+        /// Send a desktop notification (and delegate to running tray daemon when available).
         #[arg(long)]
         notify: bool,
     },
     /// Disconnect both Cloudflare WARP and ProtonVPN.
     Disconnect {
-        /// Send a desktop notification with the result.
+        /// Send a desktop notification (and delegate to running tray daemon when available).
         #[arg(long)]
         notify: bool,
     },
@@ -95,6 +101,7 @@ fn print_result(result: SwitchResult, notify: bool) -> ExitCode {
     if notify {
         notify_switch(&result);
     }
+    let _ = try_remote_refresh();
     if result.ok {
         println!("{}", result.message);
         ExitCode::SUCCESS
@@ -106,7 +113,9 @@ fn print_result(result: SwitchResult, notify: bool) -> ExitCode {
 
 pub fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let command = cli.command.unwrap_or(Commands::Tray { poll_interval: 3 });
+    let command = cli.command.unwrap_or(Commands::Tray {
+        poll_interval: DEFAULT_POLL_INTERVAL_SECS,
+    });
 
     match command {
         Commands::Tray { poll_interval } => {
@@ -134,12 +143,18 @@ pub fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Toggle { notify } => {
+            if notify && try_remote_toggle() {
+                return Ok(ExitCode::SUCCESS);
+            }
             if notify {
                 send_notification("VPN Switcher", "Switching VPN connection...", "network-vpn");
             }
             Ok(print_result(VpnManager::default().toggle(), notify))
         }
         Commands::Warp { notify } => {
+            if notify && try_remote_warp() {
+                return Ok(ExitCode::SUCCESS);
+            }
             if notify {
                 send_notification(
                     "VPN Switcher",
@@ -150,6 +165,20 @@ pub fn run() -> Result<ExitCode> {
             Ok(print_result(VpnManager::default().switch_to_warp(), notify))
         }
         Commands::Proton { server, notify } => {
+            if let Some(ref raw) = server {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && !is_valid_server_name(trimmed) {
+                    let msg = format!("Invalid ProtonVPN server name: {trimmed}");
+                    if notify {
+                        send_notification("VPN Switcher Error", &msg, "dialog-error");
+                    }
+                    eprintln!("{msg}");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            if notify && try_remote_proton(server.as_deref()) {
+                return Ok(ExitCode::SUCCESS);
+            }
             if notify {
                 send_notification("VPN Switcher", "Switching to ProtonVPN...", "network-vpn");
             }
@@ -159,6 +188,9 @@ pub fn run() -> Result<ExitCode> {
             ))
         }
         Commands::Disconnect { notify } => {
+            if notify && try_remote_disconnect() {
+                return Ok(ExitCode::SUCCESS);
+            }
             Ok(print_result(VpnManager::default().disconnect_all(), notify))
         }
         Commands::Shortcut { action } => handle_shortcut_command(action),
@@ -196,6 +228,7 @@ fn handle_shortcut_command(action: ShortcutCommand) -> Result<ExitCode> {
                 Ok(st) => {
                     let disp = st.binding.as_deref().unwrap_or(DEFAULT_SHORTCUT);
                     let _ = StateStore::default().set_shortcut_binding(Some(disp));
+                    let _ = try_remote_refresh();
                     println!(
                         "Enabled global shortcut {} ({}) -> {}",
                         disp,
@@ -212,6 +245,7 @@ fn handle_shortcut_command(action: ShortcutCommand) -> Result<ExitCode> {
         }
         ShortcutCommand::Disable => match disable_shortcut() {
             Ok(st) => {
+                let _ = try_remote_refresh();
                 println!("Disabled global shortcut ({}).", st.backend.as_str());
                 Ok(ExitCode::SUCCESS)
             }

@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ksni::Tray;
 use vpn_switcher::icons::{IconState, render_icon};
 use vpn_switcher::manager::{ActiveVpn, VpnManager, VpnStatus};
+use vpn_switcher::nm::parse_nm_active_connection_id;
 use vpn_switcher::process::{command_exists_in_path, run_with_timeout};
 use vpn_switcher::proton::{
     JSON_SENTINEL, ProtonBackend, ProtonConnectOutcome, ProtonInstallKind,
@@ -505,4 +506,18 @@ fn gvariant_string_list_roundtrip_and_preservation() {
 
     list.retain(|p| p != vpn_path);
     assert_eq!(format_gvariant_string_list(&list), existing);
+}
+
+#[test]
+fn nm_dbus_connection_id_parser_handles_proton_and_ignores_killswitch() {
+    assert_eq!(
+        parse_nm_active_connection_id("ProtonVPN FR#197").as_deref(),
+        Some("FR#197")
+    );
+    assert_eq!(
+        parse_nm_active_connection_id("ProtonVPN ").as_deref(),
+        Some("ProtonVPN")
+    );
+    assert_eq!(parse_nm_active_connection_id("pvpn-killswitch"), None);
+    assert_eq!(parse_nm_active_connection_id("Sogra"), None);
 }

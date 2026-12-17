@@ -134,12 +134,10 @@ download_release_into() {
         if [ -n "$api_json" ]; then
             asset_url="$(printf '%s\n' "$api_json" | grep -Eo "https://[^\"]+vpn-switcher-[^\"]*-${arch}-linux\.tar\.gz" | head -n 1 || true)"
             sums_url="$(printf '%s\n' "$api_json" | grep -Eo 'https://[^"]+SHA256SUMS\.txt' | head -n 1 || true)"
-            if [ -n "$asset_url" ]; then
+            if [ -n "$asset_url" ] && [ -n "$sums_url" ]; then
                 echo "Downloading latest prebuilt release (${arch}) via curl..."
                 curl -fsSL "$asset_url" -o "${dest_dir}/$(basename "$asset_url")"
-                if [ -n "$sums_url" ]; then
-                    curl -fsSL "$sums_url" -o "${dest_dir}/SHA256SUMS.txt" || true
-                fi
+                curl -fsSL "$sums_url" -o "${dest_dir}/SHA256SUMS.txt"
                 verify_and_extract_tarball "$dest_dir" "$pattern"
                 return $?
             fi
@@ -156,16 +154,23 @@ verify_and_extract_tarball() {
     tarball="$(find "$dest_dir" -maxdepth 1 -name "$pattern" | head -n 1 || true)"
     [ -n "$tarball" ] || return 1
 
-    if [ -f "${dest_dir}/SHA256SUMS.txt" ] && command -v sha256sum >/dev/null 2>&1; then
-        local base
-        base="$(basename "$tarball")"
-        if grep -q "  ${base}\$" "${dest_dir}/SHA256SUMS.txt"; then
-            echo "Verifying SHA256 checksum for ${base}..."
-            (cd "$dest_dir" && grep "  ${base}\$" SHA256SUMS.txt | sha256sum -c -)
-        fi
+    if [ ! -f "${dest_dir}/SHA256SUMS.txt" ] || ! command -v sha256sum >/dev/null 2>&1; then
+        echo "Warning: SHA256SUMS.txt or sha256sum unavailable; refusing unverified binary." >&2
+        return 1
     fi
 
-    tar -xzf "$tarball" -C "$dest_dir"
+    local base
+    base="$(basename "$tarball")"
+    if ! grep -q "  ${base}\$" "${dest_dir}/SHA256SUMS.txt"; then
+        echo "Warning: checksum entry for ${base} missing from SHA256SUMS.txt; refusing unverified binary." >&2
+        return 1
+    fi
+
+    echo "Verifying SHA256 checksum for ${base}..."
+    (cd "$dest_dir" && grep "  ${base}\$" SHA256SUMS.txt | sha256sum -c -) || return 1
+
+    tar --no-same-owner --no-same-permissions -xzf "$tarball" -C "$dest_dir"
+    chmod +x "${dest_dir}/vpn-switcher" 2>/dev/null || true
     [ -x "${dest_dir}/vpn-switcher" ]
 }
 
@@ -280,10 +285,9 @@ STARTED_METHOD="not started (--no-start)"
 if [ "$USE_SYSTEMD" -eq 1 ] && systemd_user_available; then
     mkdir -p "$SYSTEMD_USER_DIR"
     if [ -f "$SYSTEMD_SRC" ]; then
-        sed "s|%h/.local/bin/vpn-switcher|${BIN_TARGET}|g" \
-            "$SYSTEMD_SRC" > "${SYSTEMD_USER_DIR}/vpn-switcher.service"
+        install -m 644 "$SYSTEMD_SRC" "${SYSTEMD_USER_DIR}/vpn-switcher.service"
     else
-        cat > "${SYSTEMD_USER_DIR}/vpn-switcher.service" <<EOF
+        cat > "${SYSTEMD_USER_DIR}/vpn-switcher.service" <<'EOF'
 [Unit]
 Description=VPN Switcher System Tray (Cloudflare WARP / ProtonVPN)
 After=graphical-session.target NetworkManager.service
@@ -291,9 +295,11 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=${BIN_TARGET} tray
+ExecStart=%h/.local/bin/vpn-switcher tray
 Restart=on-failure
 RestartSec=3
+PrivateTmp=yes
+UMask=0077
 
 [Install]
 WantedBy=graphical-session.target

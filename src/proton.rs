@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
+use crate::nm::active_proton_server_via_dbus;
 use crate::process::{command_exists_in_path, run_with_timeout};
 use crate::state::{
     default_proton_persistence_paths, default_proton_recents_paths, is_valid_server_name,
@@ -555,6 +556,19 @@ impl ProtonBackend for SystemProtonBackend {
     }
 
     fn get_active_server(&self) -> Option<String> {
+        if let Some(nm_result) = active_proton_server_via_dbus() {
+            return match nm_result {
+                Some(srv) if srv != "ProtonVPN" => Some(srv),
+                Some(srv) => {
+                    let persistence = read_proton_persisted_server_from_paths(
+                        &default_proton_persistence_paths(),
+                    );
+                    Some(persistence.unwrap_or(srv))
+                }
+                None => None,
+            };
+        }
+
         let mut cmd = Command::new(&self.nmcli_bin);
         cmd.args([
             "-t",

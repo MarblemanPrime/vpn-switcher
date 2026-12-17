@@ -28,6 +28,9 @@ git clone https://github.com/MarblemanPrime/vpn-switcher.git && cd vpn-switcher 
 
 ## Highlights
 
+- **Event-Driven D-Bus Architecture & Tray IPC**:
+  - Reads NetworkManager active connections directly over system D-Bus and subscribes to `PropertiesChanged` signals for instant (<250 ms) status updates without 3-second subprocess polling (60 s safety fallback poll).
+  - Exposes `io.github.vpnswitcher.Control` on the session bus so global shortcuts (`Super+Ctrl+S`) delegate directly to the running tray daemon for immediate `Switching...` feedback.
 - **Pure Rust, Zero GUI/Python Runtime Dependencies**: Uses `ksni` + `zbus` (pure Rust D-Bus `StatusNotifierItem` + `DBusMenu`), so the single compiled binary works across Ubuntu/GNOME, KDE Plasma, XFCE, Sway/Waybar, Hyprland, and any `StatusNotifierWatcher`-compatible tray without requiring GTK, Qt, or Python tray bindings.
 - **Cross-Distro ProtonVPN Auto-Detection**:
   - Cleanly disconnects via ProtonVPN's running tray `DBusMenu` first, then falls back automatically to whichever ProtonVPN installation is present:
@@ -76,7 +79,7 @@ nix build
 ## CLI Usage
 
 ```bash
-vpn-switcher tray [--poll-interval 3]       # Run system tray selector (default)
+vpn-switcher tray [--poll-interval 60]      # Run system tray selector (event-driven, 60s fallback poll)
 vpn-switcher status [--json]                # Show current WARP, ProtonVPN & remembered server
 vpn-switcher toggle [--notify]              # Switch WARP <-> last ProtonVPN server
 vpn-switcher warp [--notify]                # Switch to Cloudflare WARP
@@ -85,6 +88,7 @@ vpn-switcher disconnect [--notify]          # Disconnect both VPNs
 vpn-switcher shortcut enable [KEY]          # Enable global toggle shortcut (default Super+Ctrl+S)
 vpn-switcher shortcut disable               # Disable global toggle shortcut
 vpn-switcher shortcut status [--json]       # Show global shortcut status
+vpn-switcher sync                           # Re-sync ProtonVPN GUI with an active tunnel
 vpn-switcher detect                         # Show detected ProtonVPN backend
 ```
 
