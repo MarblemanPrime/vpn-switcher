@@ -1,0 +1,181 @@
+use serde::{Deserialize, Serialize};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WarpState {
+    Connected,
+    Connecting,
+    Disconnected,
+    Error,
+}
+
+impl WarpState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::Connecting => "connecting",
+            Self::Disconnected => "disconnected",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Connected | Self::Connecting)
+    }
+}
+
+pub trait WarpBackend: Send + Sync {
+    fn get_status(&self) -> WarpState;
+    fn connect(&self, timeout: Duration) -> Result<String, String>;
+    fn disconnect(&self, timeout: Duration) -> Result<String, String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemWarpBackend {
+    warp_bin: String,
+}
+
+impl Default for SystemWarpBackend {
+    fn default() -> Self {
+        Self {
+            warp_bin: "warp-cli".to_string(),
+        }
+    }
+}
+
+impl SystemWarpBackend {
+    pub fn new(warp_bin: impl Into<String>) -> Self {
+        Self {
+            warp_bin: warp_bin.into(),
+        }
+    }
+
+    fn run_warp(&self, args: &[&str]) -> Result<std::process::Output, String> {
+        Command::new(&self.warp_bin)
+            .arg("--accept-tos")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to run `{}`: {e}", self.warp_bin))
+    }
+}
+
+impl WarpBackend for SystemWarpBackend {
+    fn get_status(&self) -> WarpState {
+        let Ok(out) = self.run_warp(&["--json", "status"]) else {
+            return WarpState::Error;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stdout.trim().is_empty() {
+            let parsed = parse_warp_status_output(&stdout);
+            if parsed != WarpState::Error {
+                return parsed;
+            }
+        }
+        // Fallback for older warp-cli without --json
+        if !out.status.success()
+            && let Ok(plain) = self.run_warp(&["status"])
+        {
+            return parse_warp_status_output(&String::from_utf8_lossy(&plain.stdout));
+        }
+        parse_warp_status_output(&stderr)
+    }
+
+    fn connect(&self, timeout: Duration) -> Result<String, String> {
+        let out = self.run_warp(&["connect"])?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = if err.trim().is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                err.trim().to_string()
+            };
+            return Err(format!("warp-cli connect failed: {msg}"));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut last = WarpState::Connecting;
+        while Instant::now() < deadline {
+            last = self.get_status();
+            if last == WarpState::Connected {
+                return Ok("Connected to Cloudflare WARP.".to_string());
+            }
+            thread::sleep(Duration::from_millis(350));
+        }
+        Err(format!(
+            "Timed out waiting for WARP to connect (status: {}).",
+            last.as_str()
+        ))
+    }
+
+    fn disconnect(&self, timeout: Duration) -> Result<String, String> {
+        let out = self.run_warp(&["disconnect"])?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = if err.trim().is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                err.trim().to_string()
+            };
+            return Err(format!("warp-cli disconnect failed: {msg}"));
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut last = WarpState::Connected;
+        while Instant::now() < deadline {
+            last = self.get_status();
+            if last == WarpState::Disconnected {
+                return Ok("Disconnected Cloudflare WARP.".to_string());
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+        Err(format!(
+            "Timed out waiting for WARP to disconnect (status: {}).",
+            last.as_str()
+        ))
+    }
+}
+
+pub fn parse_warp_status_output(output: &str) -> WarpState {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return WarpState::Error;
+    }
+
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(raw) = json.get("status").and_then(|v| v.as_str())
+    {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "connected" => return WarpState::Connected,
+            "connecting" => return WarpState::Connecting,
+            "disconnected" => return WarpState::Disconnected,
+            _ => {
+                if lower.contains("disconnect") {
+                    return WarpState::Disconnected;
+                }
+                if lower.contains("connecting") {
+                    return WarpState::Connecting;
+                }
+                if lower.contains("connected") {
+                    return WarpState::Connected;
+                }
+            }
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("disconnected") {
+        WarpState::Disconnected
+    } else if lower.contains("connecting") {
+        WarpState::Connecting
+    } else if lower.contains("connected") {
+        WarpState::Connected
+    } else {
+        WarpState::Error
+    }
+}

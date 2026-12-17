@@ -1,0 +1,32 @@
+pkgname=vpn-switcher
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Cross-distro Rust system tray and CLI selector between Cloudflare WARP and ProtonVPN"
+arch=('x86_64' 'aarch64')
+url="https://github.com/MarblemanPrime/vpn-switcher"
+license=('MIT')
+depends=('networkmanager')
+optdepends=(
+  'cloudflare-warp-bin: Cloudflare WARP client'
+  'proton-vpn-gtk-app: ProtonVPN GUI client'
+)
+makedepends=('cargo')
+source=()
+
+build() {
+  cd "$startdir/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --release --locked
+}
+
+check() {
+  cd "$startdir/../.."
+  cargo test --locked
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "target/release/vpn-switcher" "$pkgdir/usr/bin/vpn-switcher"
+  install -Dm644 "icons/vpn-switcher.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/vpn-switcher.svg"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

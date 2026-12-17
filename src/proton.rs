@@ -1,0 +1,760 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use zbus::blocking::Connection;
+use zbus::zvariant::OwnedValue;
+
+use crate::state::{
+    default_proton_persistence_paths, default_proton_recents_paths,
+    read_proton_persisted_server_from_paths, read_proton_recents_server_from_paths,
+};
+
+pub const JSON_SENTINEL: &str = "__VPN_SWITCHER_JSON__:";
+const PROTON_FLATPAK_ID: &str = "com.protonvpn.www";
+
+const PROTON_PYTHON_HELPER: &str = r##"
+import asyncio
+import json
+import sys
+from proton.vpn.connection import states
+from proton.vpn.core.api import ProtonVPNAPI
+from proton.vpn.core.usage import ClientTypeMetadata
+
+SENTINEL = "__VPN_SWITCHER_JSON__:"
+
+def emit(payload):
+    print(SENTINEL + json.dumps(payload), flush=True)
+
+async def run():
+    action = sys.argv[1] if len(sys.argv) > 1 else ""
+    target = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+
+    api = ProtonVPNAPI(ClientTypeMetadata(type="gui"))
+    if not api.is_user_logged_in():
+        emit({"ok": False, "error": "ProtonVPN is not logged in. Please sign in via Proton VPN first."})
+        return
+
+    connector = await api.get_vpn_connector()
+    loop = asyncio.get_running_loop()
+    done_event = asyncio.Event()
+    outcome = {"state": type(connector.current_state).__name__, "server": None, "error": None}
+
+    class Subscriber:
+        def status_update(self, status):
+            name = type(status).__name__
+            if isinstance(status, states.Connected):
+                conn = getattr(status.context, "connection", None) or connector.current_connection
+                outcome["state"] = name
+                outcome["server"] = getattr(conn, "server_name", None)
+                loop.call_soon_threadsafe(done_event.set)
+            elif isinstance(status, states.Error):
+                outcome["state"] = name
+                evt = getattr(status.context, "event", None)
+                err = getattr(getattr(evt, "context", None), "error", None)
+                outcome["error"] = str(err or "Connection failed")
+                loop.call_soon_threadsafe(done_event.set)
+            elif action == "disconnect" and isinstance(status, states.Disconnected):
+                outcome["state"] = name
+                loop.call_soon_threadsafe(done_event.set)
+
+    sub = Subscriber()
+    connector.register(sub)
+    try:
+        if action == "disconnect":
+            if isinstance(connector.current_state, states.Disconnected):
+                emit({"ok": True, "state": "Disconnected"})
+                return
+            await connector.disconnect()
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=12.0)
+            except asyncio.TimeoutError:
+                pass
+            emit({"ok": isinstance(connector.current_state, states.Disconnected), "state": type(connector.current_state).__name__})
+            return
+
+        if action == "connect":
+            fallback = False
+            server_list = api.server_list
+            if target:
+                if "#" in target:
+                    if server_list and server_list.has_server(target):
+                        await api.connect_to_server(target)
+                    else:
+                        fallback = True
+                        await api.connect_to_fastest_server()
+                elif len(target) == 2 and target.isalpha():
+                    try:
+                        await api.connect_to_country(target.upper())
+                    except Exception:
+                        fallback = True
+                        await api.connect_to_fastest_server()
+                else:
+                    fallback = True
+                    await api.connect_to_fastest_server()
+            else:
+                await api.connect_to_fastest_server()
+
+            if isinstance(connector.current_state, states.Connected):
+                conn = connector.current_connection
+                emit({
+                    "ok": True,
+                    "state": "Connected",
+                    "server": getattr(conn, "server_name", None) or target or None,
+                    "fallback": fallback,
+                })
+                return
+
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=25.0)
+            except asyncio.TimeoutError:
+                emit({
+                    "ok": False,
+                    "state": type(connector.current_state).__name__,
+                    "error": "Timed out waiting for ProtonVPN to connect.",
+                    "fallback": fallback,
+                })
+                return
+
+            if outcome["state"] == "Connected":
+                emit({
+                    "ok": True,
+                    "state": "Connected",
+                    "server": outcome["server"] or target or None,
+                    "fallback": fallback,
+                })
+            else:
+                emit({
+                    "ok": False,
+                    "state": outcome["state"],
+                    "error": outcome["error"] or f"ProtonVPN ended in state {outcome['state']}",
+                    "fallback": fallback,
+                })
+            return
+
+        emit({"ok": False, "error": f"Unknown action: {action}"})
+    finally:
+        connector.unregister(sub)
+
+asyncio.run(run())
+"##;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtonInstallKind {
+    NativePythonApi,
+    SnapPythonApi,
+    FlatpakPythonApi,
+    ProtonVpnCli,
+    NmcliDirect,
+}
+
+impl ProtonInstallKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NativePythonApi => "native_python_api",
+            Self::SnapPythonApi => "snap_python_api",
+            Self::FlatpakPythonApi => "flatpak_python_api",
+            Self::ProtonVpnCli => "protonvpn_cli",
+            Self::NmcliDirect => "nmcli_direct",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtonConnectOutcome {
+    pub server: Option<String>,
+    pub message: String,
+    pub fallback: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct HelperResponse {
+    ok: bool,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    fallback: bool,
+}
+
+pub trait ProtonBackend: Send + Sync {
+    fn detect_install_kind(&self) -> ProtonInstallKind;
+    fn get_active_server(&self) -> Option<String>;
+    fn resolve_fallback_server(&self) -> Option<String>;
+    fn disconnect(&self, timeout: Duration) -> Result<String, String>;
+    fn connect(
+        &self,
+        server_name: Option<&str>,
+        timeout: Duration,
+    ) -> Result<ProtonConnectOutcome, String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemProtonBackend {
+    nmcli_bin: String,
+    python_bin: String,
+    snap_bin: String,
+    flatpak_bin: String,
+}
+
+impl Default for SystemProtonBackend {
+    fn default() -> Self {
+        Self {
+            nmcli_bin: "nmcli".to_string(),
+            python_bin: "python3".to_string(),
+            snap_bin: "snap".to_string(),
+            flatpak_bin: "flatpak".to_string(),
+        }
+    }
+}
+
+impl SystemProtonBackend {
+    fn command_succeeds(&self, bin: &str, args: &[&str]) -> bool {
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn command_exists(&self, bin: &str) -> bool {
+        Command::new("sh")
+            .args([
+                "-c",
+                &format!("command -v {} >/dev/null 2>&1", shell_quote(bin)),
+            ])
+            .stdin(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn active_nmcli_connection_name(&self) -> Option<String> {
+        let out = Command::new(&self.nmcli_bin)
+            .args([
+                "-t",
+                "-f",
+                "NAME,TYPE,DEVICE,STATE",
+                "connection",
+                "show",
+                "--active",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for raw_line in stdout.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts = split_nmcli_terse_line(line);
+            if parts.len() < 4 {
+                continue;
+            }
+            let (name, device, state) = (&parts[0], &parts[2], &parts[3]);
+            if !state.is_empty() && !state.eq_ignore_ascii_case("activated") {
+                continue;
+            }
+            if name.starts_with("ProtonVPN ") || device == "proton0" {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    fn disconnect_via_dbus(&self, timeout: Duration) -> bool {
+        let Ok(conn) = Connection::session() else {
+            return false;
+        };
+        let Ok(dbus_proxy) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+            return false;
+        };
+        let Ok(names) = dbus_proxy.list_names() else {
+            return false;
+        };
+        let targets: Vec<String> = names
+            .into_iter()
+            .map(|n| n.as_str().to_string())
+            .filter(|n| n.starts_with("org.kde.StatusNotifierItem-proton.vpn.app.gtk-"))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+
+        let mut clicked = false;
+        for bus_name in targets {
+            let Ok(proxy) = zbus::blocking::Proxy::new(
+                &conn,
+                bus_name.as_str(),
+                "/MenuBar",
+                "com.canonical.dbusmenu",
+            ) else {
+                continue;
+            };
+            let empty_props: Vec<&str> = Vec::new();
+            let Ok((_rev, layout)) =
+                proxy.call::<_, _, (u32, OwnedValue)>("GetLayout", &(0_i32, -1_i32, empty_props))
+            else {
+                continue;
+            };
+            if let Some(item_id) = find_dbus_disconnect_id(&layout) {
+                let empty_data = zbus::zvariant::Value::from("");
+                if proxy
+                    .call::<_, _, ()>("Event", &(item_id, "clicked", empty_data, 0_u32))
+                    .is_ok()
+                {
+                    clicked = true;
+                    break;
+                }
+            }
+        }
+
+        if !clicked {
+            return false;
+        }
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.get_active_server().is_none() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(350));
+        }
+        self.get_active_server().is_none()
+    }
+
+    fn run_python_helper(
+        &self,
+        kind: ProtonInstallKind,
+        action: &str,
+        server_name: Option<&str>,
+    ) -> Result<HelperResponse, String> {
+        let mut inner = format!(
+            "{} -c {} {}",
+            shell_quote(&self.python_bin),
+            shell_quote(PROTON_PYTHON_HELPER),
+            shell_quote(action)
+        );
+        if let Some(srv) = server_name {
+            inner.push(' ');
+            inner.push_str(&shell_quote(srv));
+        }
+
+        let out = match kind {
+            ProtonInstallKind::NativePythonApi => Command::new(&self.python_bin)
+                .arg("-c")
+                .arg(PROTON_PYTHON_HELPER)
+                .arg(action)
+                .args(server_name)
+                .stdin(Stdio::null())
+                .output(),
+            ProtonInstallKind::SnapPythonApi => Command::new(&self.snap_bin)
+                .args(["run", "--shell", "proton-vpn", "-c", &inner])
+                .stdin(Stdio::null())
+                .output(),
+            ProtonInstallKind::FlatpakPythonApi => Command::new(&self.flatpak_bin)
+                .args(["run", "--command=sh", PROTON_FLATPAK_ID, "-c", &inner])
+                .stdin(Stdio::null())
+                .output(),
+            _ => return Err("Unsupported Python helper backend".to_string()),
+        }
+        .map_err(|e| format!("Failed to invoke ProtonVPN helper ({}): {e}", kind.as_str()))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(json_str) = parse_sentinel_json(&stdout) {
+            return serde_json::from_str::<HelperResponse>(&json_str)
+                .map_err(|e| format!("Invalid JSON from ProtonVPN helper: {e}"));
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        Err(format!(
+            "Unexpected output from ProtonVPN helper (exit {:?}): {}",
+            out.status.code(),
+            detail.chars().take(300).collect::<String>()
+        ))
+    }
+
+    fn nmcli_saved_proton_profiles(&self) -> Vec<String> {
+        let Ok(out) = Command::new(&self.nmcli_bin)
+            .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let parts = split_nmcli_terse_line(line.trim());
+                let name = parts.first()?;
+                if name.starts_with("ProtonVPN ") {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+impl ProtonBackend for SystemProtonBackend {
+    fn detect_install_kind(&self) -> ProtonInstallKind {
+        // 1. Native system ProtonVPN Python packages (Debian/Ubuntu/Fedora/Arch AUR)
+        if self.command_succeeds(&self.python_bin, &["-c", "import proton.vpn.core.api"]) {
+            return ProtonInstallKind::NativePythonApi;
+        }
+        // 2. Snap package (Ubuntu)
+        if Path::new("/snap/proton-vpn/current").exists()
+            || self.command_succeeds(&self.snap_bin, &["list", "proton-vpn"])
+        {
+            return ProtonInstallKind::SnapPythonApi;
+        }
+        // 3. Flatpak package
+        if self.command_succeeds(&self.flatpak_bin, &["info", PROTON_FLATPAK_ID]) {
+            return ProtonInstallKind::FlatpakPythonApi;
+        }
+        // 4. Legacy / standalone ProtonVPN CLI
+        if self.command_exists("protonvpn-cli") || self.command_exists("protonvpn") {
+            return ProtonInstallKind::ProtonVpnCli;
+        }
+        // 5. Generic NetworkManager WireGuard/OpenVPN fallback
+        ProtonInstallKind::NmcliDirect
+    }
+
+    fn get_active_server(&self) -> Option<String> {
+        let persistence =
+            read_proton_persisted_server_from_paths(&default_proton_persistence_paths());
+        if let Ok(out) = Command::new(&self.nmcli_bin)
+            .args([
+                "-t",
+                "-f",
+                "NAME,TYPE,DEVICE,STATE",
+                "connection",
+                "show",
+                "--active",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(srv) = parse_nmcli_proton_server(&stdout, persistence.as_deref()) {
+                return Some(srv);
+            }
+        }
+
+        // Distro-agnostic interface fallback (e.g., systemd-networkd or wg-quick without nmcli)
+        if Path::new("/sys/class/net/proton0").exists() {
+            return Some(persistence.unwrap_or_else(|| "ProtonVPN".to_string()));
+        }
+        None
+    }
+
+    fn resolve_fallback_server(&self) -> Option<String> {
+        read_proton_persisted_server_from_paths(&default_proton_persistence_paths())
+            .or_else(|| read_proton_recents_server_from_paths(&default_proton_recents_paths()))
+    }
+
+    fn disconnect(&self, timeout: Duration) -> Result<String, String> {
+        if self.get_active_server().is_none() {
+            return Ok("ProtonVPN already disconnected.".to_string());
+        }
+
+        if self.disconnect_via_dbus(timeout.min(Duration::from_secs(8))) {
+            return Ok("Disconnected ProtonVPN.".to_string());
+        }
+
+        let kind = self.detect_install_kind();
+        match kind {
+            ProtonInstallKind::NativePythonApi
+            | ProtonInstallKind::SnapPythonApi
+            | ProtonInstallKind::FlatpakPythonApi => {
+                let res = self.run_python_helper(kind, "disconnect", None)?;
+                if res.ok || self.get_active_server().is_none() {
+                    return Ok("Disconnected ProtonVPN.".to_string());
+                }
+                Err(res
+                    .error
+                    .unwrap_or_else(|| "Failed to disconnect ProtonVPN.".to_string()))
+            }
+            ProtonInstallKind::ProtonVpnCli => {
+                let bin = if self.command_exists("protonvpn-cli") {
+                    "protonvpn-cli"
+                } else {
+                    "protonvpn"
+                };
+                let out = Command::new(bin)
+                    .arg("disconnect")
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to run `{bin} disconnect`: {e}"))?;
+                if out.status.success() || self.get_active_server().is_none() {
+                    Ok("Disconnected ProtonVPN.".to_string())
+                } else {
+                    Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+                }
+            }
+            ProtonInstallKind::NmcliDirect => {
+                if let Some(conn_name) = self.active_nmcli_connection_name() {
+                    let out = Command::new(&self.nmcli_bin)
+                        .args(["connection", "down", &conn_name])
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|e| format!("Failed to run nmcli connection down: {e}"))?;
+                    if out.status.success() || self.get_active_server().is_none() {
+                        return Ok("Disconnected ProtonVPN.".to_string());
+                    }
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+                Err("Unable to determine active ProtonVPN connection to disconnect.".to_string())
+            }
+        }
+    }
+
+    fn connect(
+        &self,
+        server_name: Option<&str>,
+        _timeout: Duration,
+    ) -> Result<ProtonConnectOutcome, String> {
+        let kind = self.detect_install_kind();
+        match kind {
+            ProtonInstallKind::NativePythonApi
+            | ProtonInstallKind::SnapPythonApi
+            | ProtonInstallKind::FlatpakPythonApi => {
+                let res = self.run_python_helper(kind, "connect", server_name)?;
+                if !res.ok {
+                    return Err(res
+                        .error
+                        .unwrap_or_else(|| "Failed to connect ProtonVPN.".to_string()));
+                }
+                let connected_server = res
+                    .server
+                    .or_else(|| self.get_active_server())
+                    .or_else(|| server_name.map(ToString::to_string));
+                let message = match (res.fallback, connected_server.as_deref()) {
+                    (true, Some(srv)) => format!("Last server unavailable; connected to {srv}."),
+                    (_, Some(srv)) => format!("Connected to ProtonVPN ({srv})."),
+                    (_, None) => "Connected to ProtonVPN.".to_string(),
+                };
+                Ok(ProtonConnectOutcome {
+                    server: connected_server,
+                    message,
+                    fallback: res.fallback,
+                })
+            }
+            ProtonInstallKind::ProtonVpnCli => {
+                let bin = if self.command_exists("protonvpn-cli") {
+                    "protonvpn-cli"
+                } else {
+                    "protonvpn"
+                };
+                let mut cmd = Command::new(bin);
+                cmd.arg("connect");
+                if let Some(srv) = server_name {
+                    cmd.arg(srv);
+                } else {
+                    cmd.arg("-f");
+                }
+                let out = cmd
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to run `{bin} connect`: {e}"))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!("{bin} connect failed: {}", err.trim()));
+                }
+                let connected = self
+                    .get_active_server()
+                    .or_else(|| server_name.map(ToString::to_string));
+                let message = connected
+                    .as_deref()
+                    .map(|s| format!("Connected to ProtonVPN ({s})."))
+                    .unwrap_or_else(|| "Connected to ProtonVPN.".to_string());
+                Ok(ProtonConnectOutcome {
+                    server: connected,
+                    message,
+                    fallback: false,
+                })
+            }
+            ProtonInstallKind::NmcliDirect => {
+                let profiles = self.nmcli_saved_proton_profiles();
+                let target_profile = if let Some(srv) = server_name {
+                    let desired = format!("ProtonVPN {srv}");
+                    profiles
+                        .iter()
+                        .find(|p| **p == desired)
+                        .cloned()
+                        .or_else(|| profiles.into_iter().next())
+                } else {
+                    profiles.into_iter().next()
+                };
+                let Some(profile) = target_profile else {
+                    return Err(
+                        "No ProtonVPN client or NetworkManager ProtonVPN profile found."
+                            .to_string(),
+                    );
+                };
+                let out = Command::new(&self.nmcli_bin)
+                    .args(["connection", "up", &profile])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to run nmcli connection up: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "nmcli failed to bring up {profile}: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let srv = profile
+                    .strip_prefix("ProtonVPN ")
+                    .map(str::trim)
+                    .map(ToString::to_string);
+                Ok(ProtonConnectOutcome {
+                    server: srv.clone(),
+                    message: format!(
+                        "Connected to ProtonVPN ({}).",
+                        srv.as_deref().unwrap_or(&profile)
+                    ),
+                    fallback: false,
+                })
+            }
+        }
+    }
+}
+
+pub fn split_nmcli_terse_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == ':' {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+pub fn parse_nmcli_proton_server(
+    stdout: &str,
+    persistence_fallback: Option<&str>,
+) -> Option<String> {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts = split_nmcli_terse_line(line);
+        if parts.len() < 4 {
+            continue;
+        }
+        let (name, device, state) = (&parts[0], &parts[2], &parts[3]);
+        if !state.is_empty() && !state.eq_ignore_ascii_case("activated") {
+            continue;
+        }
+        if let Some(rest) = name.strip_prefix("ProtonVPN ") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+            return Some(persistence_fallback.unwrap_or("ProtonVPN").to_string());
+        }
+        if device == "proton0" {
+            return Some(persistence_fallback.unwrap_or("ProtonVPN").to_string());
+        }
+    }
+    None
+}
+
+pub fn parse_sentinel_json(stdout: &str) -> Option<String> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(JSON_SENTINEL) {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+fn find_dbus_disconnect_id(node: &zbus::zvariant::Value<'_>) -> Option<i32> {
+    let mut current = node;
+    while let zbus::zvariant::Value::Value(inner) = current {
+        current = inner;
+    }
+    let zbus::zvariant::Value::Structure(structure) = current else {
+        return None;
+    };
+    let fields = structure.fields();
+    if fields.len() < 3 {
+        return None;
+    }
+    let item_id = fields[0].downcast_ref::<i32>().ok()?;
+
+    if let zbus::zvariant::Value::Dict(props) = &fields[1] {
+        let mut label = String::new();
+        let mut enabled = true;
+        let mut visible = true;
+        for (k, v) in props.iter() {
+            let Ok(key) = k.downcast_ref::<&str>() else {
+                continue;
+            };
+            match key {
+                "label" => {
+                    if let Ok(val) = v.downcast_ref::<&str>() {
+                        label = val.replace('_', "");
+                    }
+                }
+                "enabled" => {
+                    if let Ok(val) = v.downcast_ref::<bool>() {
+                        enabled = val;
+                    }
+                }
+                "visible" => {
+                    if let Ok(val) = v.downcast_ref::<bool>() {
+                        visible = val;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if enabled && visible && matches!(label.trim(), "Disconnect" | "Cancel Connection") {
+            return Some(item_id);
+        }
+    }
+
+    if let zbus::zvariant::Value::Array(children) = &fields[2] {
+        for child in children.iter() {
+            if let Some(found) = find_dbus_disconnect_id(child) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}

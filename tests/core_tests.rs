@@ -1,0 +1,380 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ksni::Tray;
+use vpn_switcher::icons::{IconState, render_icon};
+use vpn_switcher::manager::{ActiveVpn, VpnManager, VpnStatus};
+use vpn_switcher::proton::{
+    JSON_SENTINEL, ProtonBackend, ProtonConnectOutcome, ProtonInstallKind,
+    parse_nmcli_proton_server, parse_sentinel_json, split_nmcli_terse_line,
+};
+use vpn_switcher::state::{
+    MAX_RECENT_SERVERS, StateStore, SwitcherState, read_proton_persisted_server_from_paths,
+    read_proton_recents_server_from_paths,
+};
+use vpn_switcher::tray::{VpnTray, resolve_visuals};
+use vpn_switcher::warp::{WarpBackend, WarpState, parse_warp_status_output};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "vpn-switcher-test-{}-{}-{}",
+        name,
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Clone)]
+struct FakeWarp {
+    status: Arc<Mutex<WarpState>>,
+    connect_calls: Arc<AtomicUsize>,
+    disconnect_calls: Arc<AtomicUsize>,
+}
+
+impl FakeWarp {
+    fn new(initial: WarpState) -> Self {
+        Self {
+            status: Arc::new(Mutex::new(initial)),
+            connect_calls: Arc::new(AtomicUsize::new(0)),
+            disconnect_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl WarpBackend for FakeWarp {
+    fn get_status(&self) -> WarpState {
+        *self.status.lock().unwrap()
+    }
+
+    fn connect(&self, _timeout: Duration) -> Result<String, String> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        *self.status.lock().unwrap() = WarpState::Connected;
+        Ok("Connected to Cloudflare WARP.".to_string())
+    }
+
+    fn disconnect(&self, _timeout: Duration) -> Result<String, String> {
+        self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
+        *self.status.lock().unwrap() = WarpState::Disconnected;
+        Ok("Disconnected Cloudflare WARP.".to_string())
+    }
+}
+
+#[derive(Clone)]
+struct FakeProton {
+    active: Arc<Mutex<Option<String>>>,
+    fallback: Option<String>,
+    connect_calls: Arc<Mutex<Vec<Option<String>>>>,
+    disconnect_calls: Arc<AtomicUsize>,
+    connect_delay: Duration,
+}
+
+impl FakeProton {
+    fn new(active: Option<&str>, fallback: Option<&str>) -> Self {
+        Self {
+            active: Arc::new(Mutex::new(active.map(ToString::to_string))),
+            fallback: fallback.map(ToString::to_string),
+            connect_calls: Arc::new(Mutex::new(Vec::new())),
+            disconnect_calls: Arc::new(AtomicUsize::new(0)),
+            connect_delay: Duration::ZERO,
+        }
+    }
+}
+
+impl ProtonBackend for FakeProton {
+    fn detect_install_kind(&self) -> ProtonInstallKind {
+        ProtonInstallKind::NativePythonApi
+    }
+
+    fn get_active_server(&self) -> Option<String> {
+        self.active.lock().unwrap().clone()
+    }
+
+    fn resolve_fallback_server(&self) -> Option<String> {
+        self.fallback.clone()
+    }
+
+    fn disconnect(&self, _timeout: Duration) -> Result<String, String> {
+        self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
+        *self.active.lock().unwrap() = None;
+        Ok("Disconnected ProtonVPN.".to_string())
+    }
+
+    fn connect(
+        &self,
+        server_name: Option<&str>,
+        _timeout: Duration,
+    ) -> Result<ProtonConnectOutcome, String> {
+        self.connect_calls
+            .lock()
+            .unwrap()
+            .push(server_name.map(ToString::to_string));
+        if !self.connect_delay.is_zero() {
+            thread::sleep(self.connect_delay);
+        }
+        let chosen = server_name.unwrap_or("NL#1").to_string();
+        *self.active.lock().unwrap() = Some(chosen.clone());
+        Ok(ProtonConnectOutcome {
+            server: Some(chosen.clone()),
+            message: format!("Connected to ProtonVPN ({chosen})."),
+            fallback: false,
+        })
+    }
+}
+
+#[test]
+fn state_store_missing_and_corrupt_return_defaults() {
+    let dir = temp_dir("state-defaults");
+    let store = StateStore::new(dir.join("missing.json"));
+    assert_eq!(store.load(), SwitcherState::default());
+
+    let corrupt_path = dir.join("corrupt.json");
+    fs::write(&corrupt_path, "{not valid json").unwrap();
+    let corrupt_store = StateStore::new(corrupt_path);
+    assert_eq!(corrupt_store.load(), SwitcherState::default());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn state_store_roundtrip_and_recent_dedup_cap() {
+    let dir = temp_dir("state-roundtrip");
+    let store = StateStore::new(dir.join("nested").join("state.json"));
+
+    let saved = SwitcherState {
+        last_proton_server: Some("FR#185".to_string()),
+        recent_proton_servers: vec!["FR#185".to_string(), "CH#12".to_string()],
+        last_active_vpn: Some("proton".to_string()),
+    };
+    store.save(&saved).unwrap();
+    assert_eq!(store.load(), saved);
+
+    for idx in 1..=8 {
+        store
+            .record_proton_server(&format!("FR#{idx}"), Some("proton"))
+            .unwrap();
+    }
+    let state = store.record_proton_server("FR#4", Some("proton")).unwrap();
+    assert_eq!(state.last_proton_server.as_deref(), Some("FR#4"));
+    assert_eq!(state.recent_proton_servers.len(), MAX_RECENT_SERVERS);
+    assert_eq!(
+        state.recent_proton_servers.first().map(String::as_str),
+        Some("FR#4")
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn proton_persistence_and_recents_readers_work_across_paths() {
+    let dir = temp_dir("proton-files");
+    let missing = dir.join("missing.json");
+    let persist = dir.join("connection_persistence.json");
+    fs::write(
+        &persist,
+        r#"{"connection_id":"abc","server":{"server_name":"FR#185"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_proton_persisted_server_from_paths(&[missing.clone(), persist.clone()]).as_deref(),
+        Some("FR#185")
+    );
+
+    let recents = dir.join("recents.json");
+    fs::write(&recents, r#"[{"server_name":"DE#42"},{"country":"nl"}]"#).unwrap();
+    assert_eq!(
+        read_proton_recents_server_from_paths(&[missing.clone(), recents.clone()]).as_deref(),
+        Some("DE#42")
+    );
+
+    fs::write(&recents, r#"{"items":[{"country":"ch"}]}"#).unwrap();
+    assert_eq!(
+        read_proton_recents_server_from_paths(&[recents]).as_deref(),
+        Some("CH")
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn warp_status_parsers_handle_json_and_text() {
+    assert_eq!(
+        parse_warp_status_output(r#"{"status":"Connected"}"#),
+        WarpState::Connected
+    );
+    assert_eq!(
+        parse_warp_status_output(r#"{"status":"Connecting"}"#),
+        WarpState::Connecting
+    );
+    assert_eq!(
+        parse_warp_status_output(r#"{"status":"Disconnected"}"#),
+        WarpState::Disconnected
+    );
+    assert_eq!(
+        parse_warp_status_output("Status update: Connected"),
+        WarpState::Connected
+    );
+    assert_eq!(
+        parse_warp_status_output("Status update: Disconnected"),
+        WarpState::Disconnected
+    );
+    assert_eq!(parse_warp_status_output(""), WarpState::Error);
+}
+
+#[test]
+fn nmcli_parser_handles_escaped_colons_proton0_and_excludes_killswitch() {
+    let fields = split_nmcli_terse_line(r"My\:WiFi:802-11-wireless:wlan0:activated");
+    assert_eq!(
+        fields,
+        vec!["My:WiFi", "802-11-wireless", "wlan0", "activated"]
+    );
+
+    let active = "\
+Sogra:802-11-wireless:wlp0s20f3:activated
+pvpn-killswitch-ipv6:dummy:pvpnks0:activated
+ProtonVPN FR#185:wireguard:proton0:activated
+";
+    assert_eq!(
+        parse_nmcli_proton_server(active, None).as_deref(),
+        Some("FR#185")
+    );
+
+    let proton0_only = "CustomWG:wireguard:proton0:activated\n";
+    assert_eq!(
+        parse_nmcli_proton_server(proton0_only, Some("CH#9")).as_deref(),
+        Some("CH#9")
+    );
+
+    let killswitch_only = "pvpn-killswitch-ipv6:dummy:pvpnks0:activated\n";
+    assert_eq!(
+        parse_nmcli_proton_server(killswitch_only, Some("FR#185")),
+        None
+    );
+}
+
+#[test]
+fn sentinel_json_parser_ignores_noisy_stdout() {
+    let noisy = format!(
+        "Split tunneling backend not found\nDebug log\n{JSON_SENTINEL}{{\"ok\":true,\"server\":\"FR#185\"}}\n"
+    );
+    assert_eq!(
+        parse_sentinel_json(&noisy).as_deref(),
+        Some(r#"{"ok":true,"server":"FR#185"}"#)
+    );
+    assert_eq!(parse_sentinel_json("plain text"), None);
+}
+
+#[test]
+fn manager_switch_and_toggle_orchestration() {
+    let dir = temp_dir("manager");
+    let store = StateStore::new(dir.join("state.json"));
+    let warp = FakeWarp::new(WarpState::Disconnected);
+    let proton = FakeProton::new(Some("FR#185"), None);
+    let mgr = VpnManager::new(
+        store.clone(),
+        Box::new(warp.clone()),
+        Box::new(proton.clone()),
+    );
+
+    let to_warp = mgr.switch_to_warp();
+    assert!(to_warp.ok);
+    assert_eq!(to_warp.target, "warp");
+    assert_eq!(proton.disconnect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(warp.connect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.load().last_proton_server.as_deref(), Some("FR#185"));
+    assert_eq!(store.load().last_active_vpn.as_deref(), Some("warp"));
+
+    let back_to_proton = mgr.toggle();
+    assert!(back_to_proton.ok);
+    assert_eq!(back_to_proton.target, "proton");
+    assert_eq!(back_to_proton.server.as_deref(), Some("FR#185"));
+    assert_eq!(warp.disconnect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *proton.connect_calls.lock().unwrap(),
+        vec![Some("FR#185".to_string())]
+    );
+
+    let disc = mgr.disconnect_all();
+    assert!(disc.ok);
+    assert_eq!(disc.target, "disconnect");
+    assert_eq!(store.load().last_active_vpn, None);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn manager_falls_back_to_fastest_and_enforces_switch_lock() {
+    let dir = temp_dir("manager-lock");
+    let store = StateStore::new(dir.join("state.json"));
+    let warp = FakeWarp::new(WarpState::Connected);
+    let mut proton = FakeProton::new(None, None);
+    proton.connect_delay = Duration::from_millis(180);
+
+    let mgr = Arc::new(VpnManager::new(
+        store.clone(),
+        Box::new(warp),
+        Box::new(proton.clone()),
+    ));
+
+    let mgr_bg = Arc::clone(&mgr);
+    let handle = thread::spawn(move || mgr_bg.switch_to_proton(None));
+    thread::sleep(Duration::from_millis(40));
+    let busy = mgr.switch_to_warp();
+    let first = handle.join().unwrap();
+
+    assert!(!busy.ok);
+    assert_eq!(busy.target, "busy");
+    assert!(first.ok);
+    assert_eq!(first.server.as_deref(), Some("NL#1"));
+    assert_eq!(*proton.connect_calls.lock().unwrap(), vec![None]);
+    assert_eq!(store.load().last_proton_server.as_deref(), Some("NL#1"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn icons_and_tray_menu_invariants() {
+    for state in [
+        IconState::Warp,
+        IconState::Proton,
+        IconState::Off,
+        IconState::Switching,
+        IconState::Both,
+    ] {
+        let icon = render_icon(state);
+        assert_eq!(icon.width, 32);
+        assert_eq!(icon.height, 32);
+        assert_eq!(icon.data.len(), 32 * 32 * 4);
+        assert!(icon.data.iter().any(|&b| b != 0));
+    }
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let status = VpnStatus {
+        warp_state: WarpState::Connected,
+        proton_state: "disconnected",
+        proton_server: None,
+        last_proton_server: Some("FR#185".to_string()),
+        recent_proton_servers: vec!["FR#185".to_string(), "CH#12".to_string()],
+        switching: false,
+        switching_message: String::new(),
+        active_vpn: ActiveVpn::Warp,
+    };
+    let (icon_state, title, desc) = resolve_visuals(&status);
+    assert_eq!(icon_state, IconState::Warp);
+    assert!(title.contains("WARP"));
+    assert!(desc.contains("FR#185"));
+
+    let tray = VpnTray::new(status, tx);
+    assert_eq!(tray.id(), "vpn-switcher");
+    let menu = tray.menu();
+    assert!(menu.len() >= 8);
+}

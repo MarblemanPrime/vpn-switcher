@@ -1,0 +1,22 @@
+[package]
+name = "vpn-switcher"
+version = "0.2.0"
+edition = "2024"
+description = "Cross-distro Rust system tray and CLI selector to switch between Cloudflare WARP and your last ProtonVPN server"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+dirs = "5"
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io", "ayatana"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

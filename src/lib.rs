@@ -1,0 +1,8 @@
+pub mod cli;
+pub mod icons;
+pub mod manager;
+pub mod notify;
+pub mod proton;
+pub mod state;
+pub mod tray;
+pub mod warp;
