@@ -3,7 +3,7 @@ set -euo pipefail
 
 export PATH="${HOME}/.cargo/bin:${PATH}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_SLUG="MarblemanPrime/vpn-switcher"
 BIN_DIR="${HOME}/.local/bin"
 BIN_TARGET="${BIN_DIR}/vpn-switcher"
 APP_DIR="${HOME}/.local/share/applications"
@@ -13,17 +13,32 @@ SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 DESKTOP_NAME="vpn-switcher.desktop"
 
 INSTALL_AUTOSTART=1
-INSTALL_SYSTEMD=0
+USE_SYSTEMD=1
+START_NOW=1
 ENABLE_SHORTCUT=0
 SHORTCUT_KEY="Super+Ctrl+S"
+FORCE_SOURCE=0
+ALLOW_RUSTUP=1
 
 for arg in "$@"; do
     case "$arg" in
         --no-autostart)
             INSTALL_AUTOSTART=0
             ;;
+        --no-systemd)
+            USE_SYSTEMD=0
+            ;;
         --systemd)
-            INSTALL_SYSTEMD=1
+            USE_SYSTEMD=1
+            ;;
+        --no-start)
+            START_NOW=0
+            ;;
+        --from-source)
+            FORCE_SOURCE=1
+            ;;
+        --no-rustup)
+            ALLOW_RUSTUP=0
             ;;
         --shortcut)
             ENABLE_SHORTCUT=1
@@ -34,15 +49,19 @@ for arg in "$@"; do
             ;;
         -h|--help)
             cat <<'EOF'
-Usage: ./install.sh [--no-autostart] [--systemd] [--shortcut[=KEY]]
+Usage: install.sh [OPTIONS]
 
-Builds the Rust release binary and installs:
-  - ~/.local/bin/vpn-switcher
-  - ~/.local/share/icons/hicolor/scalable/apps/vpn-switcher.svg
-  - ~/.local/share/applications/vpn-switcher.desktop
-  - ~/.config/autostart/vpn-switcher.desktop (unless --no-autostart)
-  - ~/.config/systemd/user/vpn-switcher.service (if --systemd is passed)
-  - Global desktop toggle shortcut (if --shortcut is passed; default Super+Ctrl+S)
+Zero-interaction installer for vpn-switcher (works from a prebuilt release
+tarball, a cloned git repository, or piped directly via curl/gh).
+
+Options:
+  --shortcut[=KEY]   Register global toggle shortcut (default: Super+Ctrl+S)
+  --no-start         Install/enable service without starting the tray now
+  --no-autostart     Skip autostart setup (systemd & XDG autostart)
+  --no-systemd       Use XDG autostart desktop entry instead of systemd --user
+  --from-source      Build from source instead of downloading a release binary
+  --no-rustup        Do not auto-install Rust toolchain if cargo is missing
+  -h, --help         Show this help message
 EOF
             exit 0
             ;;
@@ -53,17 +72,193 @@ EOF
     esac
 done
 
-if ! command -v cargo >/dev/null 2>&1; then
-    echo "cargo not found in PATH (tried \$HOME/.cargo/bin too). Install Rust from https://rustup.rs" >&2
-    exit 1
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-echo "Building vpn-switcher (release)..."
-cargo build --release --manifest-path "${SCRIPT_DIR}/Cargo.toml"
+WORK_TMP=""
+cleanup() {
+    if [ -n "$WORK_TMP" ] && [ -d "$WORK_TMP" ]; then
+        rm -rf "$WORK_TMP"
+    fi
+}
+trap cleanup EXIT
+
+make_tmp_dir() {
+    if [ -z "$WORK_TMP" ]; then
+        WORK_TMP="$(mktemp -d)"
+    fi
+    echo "$WORK_TMP"
+}
+
+detect_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo "x86_64" ;;
+        aarch64|arm64) echo "aarch64" ;;
+        *) return 1 ;;
+    esac
+}
+
+systemd_user_available() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl --user show-environment >/dev/null 2>&1
+}
+
+stop_existing_instances() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user stop vpn-switcher-tray.service 2>/dev/null || true
+        systemctl --user stop vpn-switcher.service 2>/dev/null || true
+    fi
+    pkill -x vpn-switcher 2>/dev/null || true
+    sleep 0.2
+}
+
+download_release_into() {
+    local dest_dir="$1"
+    local arch
+    arch="$(detect_arch)" || return 1
+    local pattern="vpn-switcher-*-${arch}-linux.tar.gz"
+
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        echo "Downloading latest prebuilt release (${arch}) via gh..."
+        if gh release download -R "$REPO_SLUG" -p "$pattern" -p "SHA256SUMS.txt" -D "$dest_dir" >/dev/null 2>&1; then
+            verify_and_extract_tarball "$dest_dir" "$pattern"
+            return $?
+        fi
+    fi
+
+    if command -v curl >/dev/null 2>&1; then
+        local api_json asset_url sums_url
+        api_json="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+        if [ -n "$api_json" ]; then
+            asset_url="$(printf '%s\n' "$api_json" | grep -Eo "https://[^\"]+vpn-switcher-[^\"]*-${arch}-linux\.tar\.gz" | head -n 1 || true)"
+            sums_url="$(printf '%s\n' "$api_json" | grep -Eo 'https://[^"]+SHA256SUMS\.txt' | head -n 1 || true)"
+            if [ -n "$asset_url" ]; then
+                echo "Downloading latest prebuilt release (${arch}) via curl..."
+                curl -fsSL "$asset_url" -o "${dest_dir}/$(basename "$asset_url")"
+                if [ -n "$sums_url" ]; then
+                    curl -fsSL "$sums_url" -o "${dest_dir}/SHA256SUMS.txt" || true
+                fi
+                verify_and_extract_tarball "$dest_dir" "$pattern"
+                return $?
+            fi
+        fi
+    fi
+
+    return 1
+}
+
+verify_and_extract_tarball() {
+    local dest_dir="$1"
+    local pattern="$2"
+    local tarball
+    tarball="$(find "$dest_dir" -maxdepth 1 -name "$pattern" | head -n 1 || true)"
+    [ -n "$tarball" ] || return 1
+
+    if [ -f "${dest_dir}/SHA256SUMS.txt" ] && command -v sha256sum >/dev/null 2>&1; then
+        local base
+        base="$(basename "$tarball")"
+        if grep -q "  ${base}\$" "${dest_dir}/SHA256SUMS.txt"; then
+            echo "Verifying SHA256 checksum for ${base}..."
+            (cd "$dest_dir" && grep "  ${base}\$" SHA256SUMS.txt | sha256sum -c -)
+        fi
+    fi
+
+    tar -xzf "$tarball" -C "$dest_dir"
+    [ -x "${dest_dir}/vpn-switcher" ]
+}
+
+ensure_cargo() {
+    if command -v cargo >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ "$ALLOW_RUSTUP" -ne 1 ]; then
+        return 1
+    fi
+    echo "cargo not found; installing minimal Rust toolchain via rustup..."
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+    else
+        echo "Cannot install rustup: neither curl nor wget found." >&2
+        return 1
+    fi
+    export PATH="${HOME}/.cargo/bin:${PATH}"
+    command -v cargo >/dev/null 2>&1
+}
+
+clone_source_into() {
+    local dest_dir="$1"
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        echo "Cloning ${REPO_SLUG} via gh..."
+        gh repo clone "$REPO_SLUG" "$dest_dir" -- --depth 1
+        return 0
+    fi
+    if command -v git >/dev/null 2>&1; then
+        echo "Cloning ${REPO_SLUG} via git..."
+        git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$dest_dir"
+        return 0
+    fi
+    echo "Neither gh nor git is available to fetch ${REPO_SLUG}." >&2
+    return 1
+}
+
+SOURCE_ROOT=""
+BUILT_BIN=""
+ICON_SRC=""
+SYSTEMD_SRC=""
+
+if [ -n "$SCRIPT_DIR" ] && [ -x "${SCRIPT_DIR}/vpn-switcher" ] && [ ! -f "${SCRIPT_DIR}/Cargo.toml" ] && [ "$FORCE_SOURCE" -eq 0 ]; then
+    # Context 1: Prebuilt release tarball
+    BUILT_BIN="${SCRIPT_DIR}/vpn-switcher"
+    ICON_SRC="${SCRIPT_DIR}/icons/vpn-switcher.svg"
+    SYSTEMD_SRC="${SCRIPT_DIR}/packaging/systemd/vpn-switcher.service"
+elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/Cargo.toml" ]; then
+    # Context 2: Cloned git repository
+    SOURCE_ROOT="$SCRIPT_DIR"
+    if [ "$FORCE_SOURCE" -eq 0 ] && ! command -v cargo >/dev/null 2>&1; then
+        TMP_DIR="$(make_tmp_dir)"
+        if download_release_into "$TMP_DIR"; then
+            BUILT_BIN="${TMP_DIR}/vpn-switcher"
+            ICON_SRC="${TMP_DIR}/icons/vpn-switcher.svg"
+            SYSTEMD_SRC="${TMP_DIR}/packaging/systemd/vpn-switcher.service"
+        fi
+    fi
+else
+    # Context 3: Piped standalone installer
+    TMP_DIR="$(make_tmp_dir)"
+    if [ "$FORCE_SOURCE" -eq 0 ] && download_release_into "$TMP_DIR"; then
+        BUILT_BIN="${TMP_DIR}/vpn-switcher"
+        ICON_SRC="${TMP_DIR}/icons/vpn-switcher.svg"
+        SYSTEMD_SRC="${TMP_DIR}/packaging/systemd/vpn-switcher.service"
+    else
+        SRC_DIR="${TMP_DIR}/src"
+        clone_source_into "$SRC_DIR"
+        SOURCE_ROOT="$SRC_DIR"
+    fi
+fi
+
+if [ -z "$BUILT_BIN" ]; then
+    if ! ensure_cargo; then
+        echo "cargo not found and prebuilt release unavailable. Install Rust from https://rustup.rs and re-run." >&2
+        exit 1
+    fi
+    echo "Building vpn-switcher (release)..."
+    cargo build --release --locked --manifest-path "${SOURCE_ROOT}/Cargo.toml"
+    BUILT_BIN="${SOURCE_ROOT}/target/release/vpn-switcher"
+    ICON_SRC="${SOURCE_ROOT}/icons/vpn-switcher.svg"
+    SYSTEMD_SRC="${SOURCE_ROOT}/packaging/systemd/vpn-switcher.service"
+fi
+
+stop_existing_instances
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
-install -m 755 "${SCRIPT_DIR}/target/release/vpn-switcher" "$BIN_TARGET"
-install -m 644 "${SCRIPT_DIR}/icons/vpn-switcher.svg" "${ICON_DIR}/vpn-switcher.svg"
+install -m 755 "$BUILT_BIN" "$BIN_TARGET"
+if [ -f "$ICON_SRC" ]; then
+    install -m 644 "$ICON_SRC" "${ICON_DIR}/vpn-switcher.svg"
+fi
 
 cat > "${APP_DIR}/${DESKTOP_NAME}" <<EOF
 [Desktop Entry]
@@ -77,26 +272,64 @@ Categories=Network;Utility;
 StartupNotify=false
 EOF
 
-if [ "$INSTALL_AUTOSTART" -eq 1 ]; then
-    mkdir -p "$AUTOSTART_DIR"
-    cp "${APP_DIR}/${DESKTOP_NAME}" "${AUTOSTART_DIR}/${DESKTOP_NAME}"
-    echo "Installed autostart entry: ${AUTOSTART_DIR}/${DESKTOP_NAME}"
-fi
-
-if [ "$INSTALL_SYSTEMD" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
-    mkdir -p "$SYSTEMD_USER_DIR"
-    sed "s|%h/.local/bin/vpn-switcher|${BIN_TARGET}|g" \
-        "${SCRIPT_DIR}/packaging/systemd/vpn-switcher.service" \
-        > "${SYSTEMD_USER_DIR}/vpn-switcher.service"
-    systemctl --user daemon-reload
-    systemctl --user enable --now vpn-switcher.service
-    echo "Enabled systemd user unit: ${SYSTEMD_USER_DIR}/vpn-switcher.service"
-fi
-
 if [ "$ENABLE_SHORTCUT" -eq 1 ]; then
     "$BIN_TARGET" shortcut enable "$SHORTCUT_KEY"
 fi
 
+STARTED_METHOD="not started (--no-start)"
+if [ "$USE_SYSTEMD" -eq 1 ] && systemd_user_available; then
+    mkdir -p "$SYSTEMD_USER_DIR"
+    if [ -f "$SYSTEMD_SRC" ]; then
+        sed "s|%h/.local/bin/vpn-switcher|${BIN_TARGET}|g" \
+            "$SYSTEMD_SRC" > "${SYSTEMD_USER_DIR}/vpn-switcher.service"
+    else
+        cat > "${SYSTEMD_USER_DIR}/vpn-switcher.service" <<EOF
+[Unit]
+Description=VPN Switcher System Tray (Cloudflare WARP / ProtonVPN)
+After=graphical-session.target NetworkManager.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_TARGET} tray
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+    fi
+
+    # Remove duplicate XDG autostart when systemd manages the tray
+    rm -f "${AUTOSTART_DIR}/${DESKTOP_NAME}"
+
+    systemctl --user daemon-reload
+    if [ "$INSTALL_AUTOSTART" -eq 1 ] && [ "$START_NOW" -eq 1 ]; then
+        systemctl --user enable --now vpn-switcher.service
+        STARTED_METHOD="systemd user service (enabled & running)"
+    elif [ "$INSTALL_AUTOSTART" -eq 1 ]; then
+        systemctl --user enable vpn-switcher.service
+        STARTED_METHOD="systemd user service (enabled)"
+    elif [ "$START_NOW" -eq 1 ]; then
+        systemctl --user start vpn-switcher.service
+        STARTED_METHOD="systemd user service (running)"
+    fi
+else
+    if [ "$INSTALL_AUTOSTART" -eq 1 ]; then
+        mkdir -p "$AUTOSTART_DIR"
+        cp "${APP_DIR}/${DESKTOP_NAME}" "${AUTOSTART_DIR}/${DESKTOP_NAME}"
+        echo "Installed autostart entry: ${AUTOSTART_DIR}/${DESKTOP_NAME}"
+    fi
+    if [ "$START_NOW" -eq 1 ]; then
+        if command -v setsid >/dev/null 2>&1; then
+            setsid -f "$BIN_TARGET" tray </dev/null >/dev/null 2>&1
+        else
+            nohup "$BIN_TARGET" tray </dev/null >/dev/null 2>&1 &
+        fi
+        STARTED_METHOD="background tray process"
+    fi
+fi
+
 echo "Installed binary:        ${BIN_TARGET}"
 echo "Installed desktop entry: ${APP_DIR}/${DESKTOP_NAME}"
-echo "Installed icon:          ${ICON_DIR}/vpn-switcher.svg"
+echo "Tray status:             ${STARTED_METHOD}"

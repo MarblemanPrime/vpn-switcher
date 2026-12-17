@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - name: Package release archive
+        env:
+          ARCH: ${{ matrix.arch }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG="vpn-switcher-${TAG}-${ARCH}-linux"
+          mkdir -p "dist/${PKG}/icons" "dist/${PKG}/packaging/systemd"
+          install -m 755 target/release/vpn-switcher "dist/${PKG}/vpn-switcher"
+          install -m 644 icons/vpn-switcher.svg "dist/${PKG}/icons/vpn-switcher.svg"
+          install -m 644 packaging/systemd/vpn-switcher.service "dist/${PKG}/packaging/systemd/vpn-switcher.service"
+          install -m 755 install.sh "dist/${PKG}/install.sh"
+          install -m 755 uninstall.sh "dist/${PKG}/uninstall.sh"
+          install -m 644 LICENSE "dist/${PKG}/LICENSE"
+          tar -C "dist/${PKG}" -czf "${PKG}.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: vpn-switcher-*-${{ matrix.arch }}-linux.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber *.tar.gz SHA256SUMS.txt
+          else
+            gh release create "$TAG" --title "VPN Switcher $TAG" --generate-notes *.tar.gz SHA256SUMS.txt
+          fi

@@ -2,6 +2,30 @@
 
 A lightweight, pure-Rust system tray and CLI selector for Linux that switches between **Cloudflare WARP** and **ProtonVPN**, automatically remembering and reconnecting to your **last ProtonVPN server** whenever you switch back from WARP.
 
+## Quick Install (One Command)
+
+Installs `vpn-switcher`, configures autostart (systemd user service or XDG autostart), and starts the tray icon immediately with no manual steps. When a prebuilt GitHub Release is available for `x86_64` or `aarch64`, it downloads and SHA-256 verifies it automatically; otherwise it clones and builds from source.
+
+**Private repo (via GitHub CLI `gh`):**
+
+```bash
+gh api repos/MarblemanPrime/vpn-switcher/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
+```
+
+Or with the **`Super+Ctrl+S`** global shortcut enabled automatically:
+
+```bash
+gh api repos/MarblemanPrime/vpn-switcher/contents/install.sh -H "Accept: application/vnd.github.raw" | bash -s -- --shortcut
+```
+
+**From a cloned repo:**
+
+```bash
+git clone https://github.com/MarblemanPrime/vpn-switcher.git && cd vpn-switcher && ./install.sh --shortcut
+```
+
+*(If the repository is public, `curl -fsSL https://raw.githubusercontent.com/MarblemanPrime/vpn-switcher/main/install.sh | bash -s -- --shortcut` also works without `gh`.)*
+
 ## Highlights
 
 - **Pure Rust, Zero GUI/Python Runtime Dependencies**: Uses `ksni` + `zbus` (pure Rust D-Bus `StatusNotifierItem` + `DBusMenu`), so the single compiled binary works across Ubuntu/GNOME, KDE Plasma, XFCE, Sway/Waybar, Hyprland, and any `StatusNotifierWatcher`-compatible tray without requiring GTK, Qt, or Python tray bindings.
@@ -20,19 +44,18 @@ A lightweight, pure-Rust system tray and CLI selector for Linux that switches be
   - Automatically configures GNOME, Cinnamon, XFCE, or KDE Plasma without touching existing user shortcuts (and prints ready-to-paste config lines for Sway/i3 and Hyprland).
 - **Last-Server Memory**: Persists `last_proton_server` and up to 5 `recent_proton_servers` atomically in `~/.config/vpn-switcher/state.json`.
 
-## Install
-
-### From Source (Any Linux Distro)
+## Installer Options & Alternative Packages
 
 ```bash
-./install.sh                    # Builds release binary, installs ~/.local/bin/vpn-switcher, desktop entry & autostart
-./install.sh --shortcut         # Also register global toggle shortcut (Super+Ctrl+S)
-./install.sh --shortcut=Ctrl+Alt+V  # Register a custom shortcut
-./install.sh --no-autostart     # Skip ~/.config/autostart entry
-./install.sh --systemd          # Also install & enable ~/.config/systemd/user/vpn-switcher.service
+./install.sh --shortcut              # Register global toggle shortcut (Super+Ctrl+S)
+./install.sh --shortcut=Ctrl+Alt+V   # Register a custom shortcut
+./install.sh --no-start              # Install/enable without starting the tray immediately
+./install.sh --no-autostart          # Do not enable autostart on login
+./install.sh --no-systemd            # Use XDG autostart desktop entry instead of systemd --user
+./install.sh --from-source           # Build from source instead of downloading a release binary
 ```
 
-Uninstall with:
+Uninstall cleanly with:
 
 ```bash
 ./uninstall.sh
