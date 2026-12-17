@@ -1,34 +1,29 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
-use zbus::blocking::Connection;
 use zbus::zvariant::Value;
 
+use crate::dbus::shared_session_connection;
 use crate::manager::SwitchResult;
-
-static SESSION_CONN: OnceLock<Option<Connection>> = OnceLock::new();
+use crate::process::sanitize_output_snippet;
 
 pub fn send_notification(summary: &str, body: &str, icon: &str) {
-    let Some(conn) = SESSION_CONN.get_or_init(|| Connection::session().ok()) else {
+    let Some(conn) = shared_session_connection() else {
         return;
     };
-    let Ok(proxy) = zbus::blocking::Proxy::new(
-        conn,
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-    ) else {
-        return;
-    };
+    let clean_summary = sanitize_output_snippet(summary, 120);
+    let clean_body = sanitize_output_snippet(body, 400);
     let actions: Vec<&str> = Vec::new();
     let hints: HashMap<&str, Value<'_>> = HashMap::new();
-    let _ = proxy.call::<_, _, u32>(
+    let _ = conn.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
         "Notify",
         &(
             "VPN Switcher",
             0_u32,
             icon,
-            summary,
-            body,
+            clean_summary.as_str(),
+            clean_body.as_str(),
             actions,
             hints,
             4000_i32,

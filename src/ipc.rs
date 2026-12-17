@@ -1,7 +1,10 @@
 use std::sync::Mutex;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use zbus::blocking::Connection;
 
+use crate::dbus::{
+    DEFAULT_DBUS_TIMEOUT, register_session_connection, short_timeout_session_connection,
+};
 use crate::state::is_valid_server_name;
 use crate::tray::TrayCommand;
 
@@ -10,12 +13,12 @@ pub const CONTROL_OBJECT_PATH: &str = "/io/github/vpnswitcher/Control";
 pub const CONTROL_INTERFACE: &str = "io.github.vpnswitcher.Control";
 
 pub struct TrayControlService {
-    tx: Mutex<Sender<TrayCommand>>,
+    tx: Mutex<SyncSender<TrayCommand>>,
 }
 
 impl TrayControlService {
     fn dispatch(&self, cmd: TrayCommand) -> bool {
-        self.tx.lock().is_ok_and(|tx| tx.send(cmd).is_ok())
+        self.tx.lock().is_ok_and(|tx| tx.try_send(cmd).is_ok())
     }
 }
 
@@ -50,33 +53,38 @@ impl TrayControlService {
     }
 }
 
-/// Registers `io.github.vpnswitcher.Control` on the session bus for the running tray daemon.
+/// Registers `io.github.vpnswitcher.Control` on the session bus for the running tray daemon
+/// and shares the connection with notification/Proton helpers.
 /// The returned `Connection` must be kept alive for the lifetime of the tray.
-pub fn start_control_service(tx: Sender<TrayCommand>) -> Option<Connection> {
+pub fn start_control_service(tx: SyncSender<TrayCommand>) -> Option<Connection> {
     let service = TrayControlService { tx: Mutex::new(tx) };
-    zbus::blocking::connection::Builder::session()
+    let conn = zbus::blocking::connection::Builder::session()
         .ok()?
+        .method_timeout(DEFAULT_DBUS_TIMEOUT)
         .name(CONTROL_BUS_NAME)
         .ok()?
         .serve_at(CONTROL_OBJECT_PATH, service)
         .ok()?
         .build()
-        .ok()
+        .ok()?;
+    register_session_connection(conn.clone());
+    Some(conn)
 }
 
 fn call_remote_no_args(method: &str) -> bool {
-    let Ok(conn) = Connection::session() else {
+    let Some(conn) = short_timeout_session_connection() else {
         return false;
     };
-    let Ok(proxy) = zbus::blocking::Proxy::new(
-        &conn,
-        CONTROL_BUS_NAME,
+    let Ok(reply) = conn.call_method(
+        Some(CONTROL_BUS_NAME),
         CONTROL_OBJECT_PATH,
-        CONTROL_INTERFACE,
+        Some(CONTROL_INTERFACE),
+        method,
+        &(),
     ) else {
         return false;
     };
-    proxy.call::<_, _, bool>(method, &()).unwrap_or(false)
+    reply.body().deserialize::<bool>().unwrap_or(false)
 }
 
 pub fn try_remote_toggle() -> bool {
@@ -92,20 +100,19 @@ pub fn try_remote_proton(server: Option<&str>) -> bool {
     if !arg.is_empty() && !is_valid_server_name(arg) {
         return false;
     }
-    let Ok(conn) = Connection::session() else {
+    let Some(conn) = short_timeout_session_connection() else {
         return false;
     };
-    let Ok(proxy) = zbus::blocking::Proxy::new(
-        &conn,
-        CONTROL_BUS_NAME,
+    let Ok(reply) = conn.call_method(
+        Some(CONTROL_BUS_NAME),
         CONTROL_OBJECT_PATH,
-        CONTROL_INTERFACE,
+        Some(CONTROL_INTERFACE),
+        "SwitchToProton",
+        &(arg,),
     ) else {
         return false;
     };
-    proxy
-        .call::<_, _, bool>("SwitchToProton", &(arg,))
-        .unwrap_or(false)
+    reply.body().deserialize::<bool>().unwrap_or(false)
 }
 
 pub fn try_remote_disconnect() -> bool {

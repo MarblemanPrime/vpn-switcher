@@ -1,15 +1,18 @@
 use serde::Serialize;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::process::{command_exists_in_path, run_with_timeout};
 
 pub const DEFAULT_SHORTCUT: &str = "Super+Ctrl+S";
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SHORTCUT_LEN: usize = 64;
 
 const GNOME_MEDIA_KEYS_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys";
 const GNOME_CUSTOM_BASE: &str =
@@ -33,10 +36,23 @@ pub struct ShortcutSpec {
 }
 
 impl ShortcutSpec {
+    pub fn default_binding() -> Self {
+        Self {
+            super_key: true,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            key: "s".to_string(),
+        }
+    }
+
     pub fn parse(input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err("Shortcut cannot be empty.".to_string());
+        }
+        if trimmed.len() > MAX_SHORTCUT_LEN {
+            return Err(format!("Shortcut exceeds {MAX_SHORTCUT_LEN} characters."));
         }
         if !trimmed.is_ascii()
             || trimmed.bytes().any(|b| {
@@ -251,10 +267,9 @@ fn parse_gtk_tokens(raw: &str) -> Result<Vec<String>, String> {
 
 fn normalize_key(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.len() == 1 {
-        let ch = trimmed.chars().next().unwrap();
-        if ch.is_ascii_alphanumeric() {
-            return Ok(ch.to_ascii_lowercase().to_string());
+    if let [b] = trimmed.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            return Ok((b.to_ascii_lowercase() as char).to_string());
         }
         return Err(format!("Unsupported key in shortcut: {trimmed}"));
     }
@@ -350,17 +365,52 @@ fn gnome_media_keys_available() -> bool {
     run_with_timeout(&mut cmd, None, CMD_TIMEOUT).is_ok_and(|o| o.status.success())
 }
 
+pub fn escape_desktop_exec_arg(arg: &str) -> String {
+    let sanitized: String = arg.chars().filter(|c| !c.is_control()).collect();
+    let needs_quotes = sanitized.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '$'
+                    | '`'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '*'
+                    | '?'
+                    | '~'
+                    | '='
+                    | '#'
+            )
+    });
+    if !needs_quotes {
+        return sanitized;
+    }
+    let mut out = String::with_capacity(sanitized.len() + 4);
+    out.push('"');
+    for ch in sanitized.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
 pub fn resolve_toggle_command() -> String {
     let bin_path = installed_binary_path()
         .filter(|p| p.exists())
         .or_else(|| env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("vpn-switcher"));
-    let bin_str = bin_path.to_string_lossy();
-    if bin_str.contains(char::is_whitespace) {
-        format!("\"{bin_str}\" toggle --notify")
-    } else {
-        format!("{bin_str} toggle --notify")
-    }
+    let bin_str = escape_desktop_exec_arg(&bin_path.to_string_lossy());
+    format!("{bin_str} toggle --notify")
 }
 
 fn installed_binary_path() -> Option<PathBuf> {
@@ -429,11 +479,48 @@ pub fn parse_gvariant_string_list(raw: &str) -> Vec<String> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
+
     let mut items = Vec::new();
-    for part in inner.split(',') {
-        let cleaned = part.trim().trim_matches('\'').trim_matches('"').trim();
-        if !cleaned.is_empty() {
-            items.push(cleaned.to_string());
+    let mut chars = inner.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() || ch == ',' {
+            chars.next();
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            chars.next();
+            let mut val = String::new();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    val.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == quote {
+                    break;
+                } else {
+                    val.push(c);
+                }
+            }
+            let cleaned = val.trim();
+            if !cleaned.is_empty() {
+                items.push(cleaned.to_string());
+            }
+        } else {
+            let mut val = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                val.push(c);
+                chars.next();
+            }
+            let cleaned = val.trim();
+            if !cleaned.is_empty() {
+                items.push(cleaned.to_string());
+            }
         }
     }
     items
@@ -445,7 +532,10 @@ pub fn format_gvariant_string_list(items: &[String]) -> String {
     }
     let quoted: Vec<String> = items
         .iter()
-        .map(|s| format!("'{}'", s.replace('\'', "")))
+        .map(|s| {
+            let escaped = s.replace('\\', "\\\\").replace('\'', "\\'");
+            format!("'{escaped}'")
+        })
         .collect();
     format!("[{}]", quoted.join(", "))
 }
@@ -787,13 +877,37 @@ fn kde_enable(spec: &ShortcutSpec, command: &str) -> Result<ShortcutStatus, Stri
     let Some(desktop_path) = kde_desktop_path() else {
         return Err("Unable to resolve XDG data directory for KDE desktop entry.".to_string());
     };
-    if let Some(parent) = desktop_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let Some(parent) = desktop_path.parent() else {
+        return Err("Unable to resolve XDG applications directory.".to_string());
+    };
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let safe_cmd: String = command.chars().filter(|c| !c.is_control()).collect();
     let desktop_content = format!(
-        "[Desktop Entry]\nType=Application\nName=VPN Switcher Toggle\nExec={command}\nIcon=vpn-switcher\nNoDisplay=true\n"
+        "[Desktop Entry]\nType=Application\nName=VPN Switcher Toggle\nExec={safe_cmd}\nIcon=vpn-switcher\nNoDisplay=true\n"
     );
-    fs::write(&desktop_path, desktop_content).map_err(|e| e.to_string())?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".vpn-switcher-toggle.{}.{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp_path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(desktop_content.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    if let Err(err) = fs::rename(&tmp_path, &desktop_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
 
     let val = format!("{},none,VPN Switcher Toggle", spec.to_kde_accel());
     let mut cmd = Command::new(kwrite);

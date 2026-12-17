@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
+use crate::dbus::shared_session_connection;
 use crate::nm::active_proton_server_via_dbus;
-use crate::process::{command_exists_in_path, run_with_timeout};
+use crate::process::{command_exists_in_path, run_with_timeout, sanitize_output_snippet};
 use crate::state::{
     default_proton_persistence_paths, default_proton_recents_paths, is_valid_server_name,
     read_proton_persisted_server_from_paths, read_proton_recents_server_from_paths,
@@ -85,7 +86,11 @@ async def run():
             if target:
                 if "#" in target:
                     if server_list and server_list.has_server(target):
-                        await api.connect_to_server(target)
+                        try:
+                            await api.connect_to_server(target)
+                        except Exception:
+                            fallback = True
+                            await api.connect_to_fastest_server()
                     else:
                         fallback = True
                         await api.connect_to_fastest_server()
@@ -290,51 +295,22 @@ impl SystemProtonBackend {
     }
 
     fn disconnect_via_dbus(&self, timeout: Duration) -> bool {
-        let Ok(conn) = Connection::session() else {
+        let Some(conn) = shared_session_connection() else {
             return false;
         };
-        let Ok(dbus_proxy) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
-            return false;
-        };
-        let Ok(names) = dbus_proxy.list_names() else {
-            return false;
-        };
-        let targets: Vec<String> = names
-            .into_iter()
-            .map(|n| n.as_str().to_string())
-            .filter(|n| n.starts_with("org.kde.StatusNotifierItem-proton.vpn.app.gtk-"))
-            .collect();
-        if targets.is_empty() {
+        let menus = find_proton_dbus_menus(&conn);
+        if menus.is_empty() {
             return false;
         }
 
         let mut clicked = false;
-        for bus_name in targets {
-            let Ok(proxy) = zbus::blocking::Proxy::new(
-                &conn,
-                bus_name.as_str(),
-                "/MenuBar",
-                "com.canonical.dbusmenu",
-            ) else {
-                continue;
-            };
-            let empty_props: Vec<&str> = Vec::new();
-            let Ok((_rev, layout)) =
-                proxy.call::<_, _, (u32, DBusMenuNode)>("GetLayout", &(0_i32, -1_i32, empty_props))
-            else {
-                continue;
-            };
+        for (bus_name, layout) in menus {
             if let Some(item_id) =
                 find_dbus_menu_node_id(&layout, &["Disconnect", "Cancel Connection"])
+                && click_proton_dbus_menu_item(&conn, &bus_name, item_id)
             {
-                let empty_data = zbus::zvariant::Value::from("");
-                if proxy
-                    .call::<_, _, ()>("Event", &(item_id, "clicked", empty_data, 0_u32))
-                    .is_ok()
-                {
-                    clicked = true;
-                    break;
-                }
+                clicked = true;
+                break;
             }
         }
 
@@ -353,54 +329,25 @@ impl SystemProtonBackend {
     }
 
     fn sync_proton_gui_if_desynced(&self, kind: ProtonInstallKind) -> bool {
-        let Ok(conn) = Connection::session() else {
+        let Some(conn) = shared_session_connection() else {
             return false;
         };
-        let Ok(dbus_proxy) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
-            return false;
-        };
-        let Ok(names) = dbus_proxy.list_names() else {
-            return false;
-        };
-        let targets: Vec<String> = names
-            .into_iter()
-            .map(|n| n.as_str().to_string())
-            .filter(|n| n.starts_with("org.kde.StatusNotifierItem-proton.vpn.app.gtk-"))
-            .collect();
-        if targets.is_empty() {
+        let menus = find_proton_dbus_menus(&conn);
+        if menus.is_empty() {
             return false;
         }
 
         let mut quit_bus: Option<String> = None;
 
-        for bus_name in targets {
-            let Ok(proxy) = zbus::blocking::Proxy::new(
-                &conn,
-                bus_name.as_str(),
-                "/MenuBar",
-                "com.canonical.dbusmenu",
-            ) else {
-                continue;
-            };
-            let empty_props: Vec<&str> = Vec::new();
-            let Ok((_rev, layout)) =
-                proxy.call::<_, _, (u32, DBusMenuNode)>("GetLayout", &(0_i32, -1_i32, empty_props))
-            else {
-                continue;
-            };
+        for (bus_name, layout) in menus {
             if find_dbus_menu_node_id(&layout, &["Disconnect", "Cancel Connection"]).is_some() {
                 return false;
             }
-            if let Some(item_id) = find_dbus_menu_node_id(&layout, &["Quit"]) {
-                let empty_data = zbus::zvariant::Value::from("");
-                if proxy
-                    .call::<_, _, ()>("Event", &(item_id, "clicked", empty_data, 0_u32))
-                    .is_ok()
-                {
-                    drop(proxy);
-                    quit_bus = Some(bus_name);
-                    break;
-                }
+            if let Some(item_id) = find_dbus_menu_node_id(&layout, &["Quit"])
+                && click_proton_dbus_menu_item(&conn, &bus_name, item_id)
+            {
+                quit_bus = Some(bus_name);
+                break;
             }
         }
 
@@ -411,9 +358,7 @@ impl SystemProtonBackend {
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut exited = false;
         while Instant::now() < deadline {
-            if let Ok(cur_names) = dbus_proxy.list_names()
-                && !cur_names.iter().any(|n| n.as_str() == bus_name)
-            {
+            if !dbus_name_has_owner(&conn, &bus_name) {
                 exited = true;
                 break;
             }
@@ -512,15 +457,15 @@ impl SystemProtonBackend {
         }
 
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
+        let raw_detail = if stderr.trim().is_empty() {
+            stdout.as_ref()
         } else {
-            stderr.trim()
+            stderr.as_ref()
         };
         Err(format!(
             "Unexpected output from ProtonVPN helper (exit {:?}): {}",
             out.status.code(),
-            detail.chars().take(300).collect::<String>()
+            sanitize_output_snippet(raw_detail, 240)
         ))
     }
 
@@ -626,6 +571,7 @@ impl ProtonBackend for SystemProtonBackend {
                 }
                 Err(res
                     .error
+                    .map(|e| sanitize_output_snippet(&e, 240))
                     .unwrap_or_else(|| "Failed to disconnect ProtonVPN.".to_string()))
             }
             ProtonInstallKind::ProtonVpnCli => {
@@ -641,7 +587,10 @@ impl ProtonBackend for SystemProtonBackend {
                 if out.status.success() || self.get_active_server().is_none() {
                     Ok("Disconnected ProtonVPN.".to_string())
                 } else {
-                    Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+                    Err(sanitize_output_snippet(
+                        &String::from_utf8_lossy(&out.stderr),
+                        240,
+                    ))
                 }
             }
             ProtonInstallKind::NmcliDirect => {
@@ -653,7 +602,10 @@ impl ProtonBackend for SystemProtonBackend {
                     if out.status.success() || self.get_active_server().is_none() {
                         return Ok("Disconnected ProtonVPN.".to_string());
                     }
-                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                    return Err(sanitize_output_snippet(
+                        &String::from_utf8_lossy(&out.stderr),
+                        240,
+                    ));
                 }
                 Err("Unable to determine active ProtonVPN connection to disconnect.".to_string())
             }
@@ -688,10 +640,13 @@ impl ProtonBackend for SystemProtonBackend {
                 if !res.ok {
                     return Err(res
                         .error
+                        .map(|e| sanitize_output_snippet(&e, 240))
                         .unwrap_or_else(|| "Failed to connect ProtonVPN.".to_string()));
                 }
                 let connected_server = res
                     .server
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| is_valid_server_name(s))
                     .or_else(|| self.get_active_server())
                     .or_else(|| validated_server.map(ToString::to_string));
                 let message = match (res.fallback, connected_server.as_deref()) {
@@ -722,8 +677,8 @@ impl ProtonBackend for SystemProtonBackend {
                 let out = run_with_timeout(&mut cmd, None, timeout)
                     .map_err(|e| format!("Failed to run `{bin} connect`: {e}"))?;
                 if !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    return Err(format!("{bin} connect failed: {}", err.trim()));
+                    let err = sanitize_output_snippet(&String::from_utf8_lossy(&out.stderr), 240);
+                    return Err(format!("{bin} connect failed: {err}"));
                 }
                 let connected = self
                     .get_active_server()
@@ -763,7 +718,7 @@ impl ProtonBackend for SystemProtonBackend {
                 if !out.status.success() {
                     return Err(format!(
                         "nmcli failed to bring up {profile}: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
+                        sanitize_output_snippet(&String::from_utf8_lossy(&out.stderr), 240)
                     ));
                 }
                 let srv = profile
@@ -849,6 +804,65 @@ pub fn parse_sentinel_json(stdout: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn find_proton_dbus_menus(conn: &Connection) -> Vec<(String, DBusMenuNode)> {
+    let Ok(reply) = conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "ListNames",
+        &(),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(names) = reply.body().deserialize::<Vec<String>>() else {
+        return Vec::new();
+    };
+
+    let empty_props: Vec<&str> = Vec::new();
+    let mut menus = Vec::new();
+    for bus_name in names {
+        if !bus_name.starts_with("org.kde.StatusNotifierItem-proton.vpn.app.gtk-") {
+            continue;
+        }
+        if let Ok(layout_reply) = conn.call_method(
+            Some(bus_name.as_str()),
+            "/MenuBar",
+            Some("com.canonical.dbusmenu"),
+            "GetLayout",
+            &(0_i32, -1_i32, &empty_props),
+        ) && let Ok((_rev, layout)) = layout_reply.body().deserialize::<(u32, DBusMenuNode)>()
+        {
+            menus.push((bus_name, layout));
+        }
+    }
+    menus
+}
+
+fn click_proton_dbus_menu_item(conn: &Connection, bus_name: &str, item_id: i32) -> bool {
+    let empty_data = zbus::zvariant::Value::from("");
+    conn.call_method(
+        Some(bus_name),
+        "/MenuBar",
+        Some("com.canonical.dbusmenu"),
+        "Event",
+        &(item_id, "clicked", empty_data, 0_u32),
+    )
+    .is_ok()
+}
+
+fn dbus_name_has_owner(conn: &Connection, bus_name: &str) -> bool {
+    let Ok(reply) = conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(bus_name,),
+    ) else {
+        return false;
+    };
+    reply.body().deserialize::<bool>().unwrap_or(false)
 }
 
 fn find_dbus_menu_node_id(node: &DBusMenuNode, labels: &[&str]) -> Option<i32> {

@@ -1,17 +1,19 @@
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
-use zbus::blocking::Connection;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::proxy::CacheProperties;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+
+use crate::dbus::shared_system_connection;
 
 const NM_BUS: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 const NM_IFACE: &str = "org.freedesktop.NetworkManager";
 const NM_ACTIVE_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
-const NM_DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
+const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const NM_ACTIVE_STATE_ACTIVATED: u32 = 2;
-
-static SYSTEM_CONN: OnceLock<Option<Connection>> = OnceLock::new();
 
 pub fn parse_nm_active_connection_id(id: &str) -> Option<String> {
     id.strip_prefix("ProtonVPN ").map(|rest| {
@@ -24,49 +26,58 @@ pub fn parse_nm_active_connection_id(id: &str) -> Option<String> {
     })
 }
 
-/// Queries NetworkManager over the system D-Bus with zero subprocess spawns.
+/// Queries NetworkManager over the system D-Bus with zero subprocess spawns
+/// and zero `Proxy` property-cache churn.
 ///
 /// Returns:
 /// - `Some(Some(server))` when ProtonVPN is active
 /// - `Some(None)` when NetworkManager D-Bus succeeded and ProtonVPN is not active
 /// - `None` when NetworkManager / system D-Bus is unavailable (caller should fall back)
 pub fn active_proton_server_via_dbus() -> Option<Option<String>> {
-    let conn = SYSTEM_CONN
-        .get_or_init(|| Connection::system().ok())
-        .as_ref()?;
-    let nm_proxy = zbus::blocking::Proxy::new(conn, NM_BUS, NM_PATH, NM_IFACE).ok()?;
-    let active_paths: Vec<OwnedObjectPath> = nm_proxy.get_property("ActiveConnections").ok()?;
+    let conn = shared_system_connection()?;
+    let reply = conn
+        .call_method(
+            Some(NM_BUS),
+            NM_PATH,
+            Some(DBUS_PROPS_IFACE),
+            "Get",
+            &(NM_IFACE, "ActiveConnections"),
+        )
+        .ok()?;
+    let active_val: OwnedValue = reply.body().deserialize().ok()?;
+    let active_paths: Vec<OwnedObjectPath> = active_val.try_into().ok()?;
 
-    let mut matched_proton0 = false;
     for path in active_paths {
-        let Ok(conn_proxy) =
-            zbus::blocking::Proxy::new(conn, NM_BUS, path.as_str(), NM_ACTIVE_CONN_IFACE)
+        let Ok(props_msg) = conn.call_method(
+            Some(NM_BUS),
+            path.as_str(),
+            Some(DBUS_PROPS_IFACE),
+            "GetAll",
+            &(NM_ACTIVE_CONN_IFACE,),
+        ) else {
+            continue;
+        };
+        let Ok(props) = props_msg
+            .body()
+            .deserialize::<HashMap<String, OwnedValue>>()
         else {
             continue;
         };
-        let state: u32 = conn_proxy.get_property("State").unwrap_or(0);
+        let state = props
+            .get("State")
+            .and_then(|v| v.downcast_ref::<u32>().ok())
+            .unwrap_or(0);
         if state != NM_ACTIVE_STATE_ACTIVATED {
             continue;
         }
-        if let Ok(id) = conn_proxy.get_property::<String>("Id")
-            && let Some(server) = parse_nm_active_connection_id(&id)
+        if let Some(id) = props.get("Id").and_then(|v| v.downcast_ref::<&str>().ok())
+            && let Some(server) = parse_nm_active_connection_id(id)
         {
             return Some(Some(server));
         }
-        if let Ok(devices) = conn_proxy.get_property::<Vec<OwnedObjectPath>>("Devices") {
-            for dev_path in devices {
-                if let Ok(dev_proxy) =
-                    zbus::blocking::Proxy::new(conn, NM_BUS, dev_path.as_str(), NM_DEVICE_IFACE)
-                    && let Ok(iface) = dev_proxy.get_property::<String>("Interface")
-                    && iface == "proton0"
-                {
-                    matched_proton0 = true;
-                }
-            }
-        }
     }
 
-    if matched_proton0 {
+    if Path::new("/sys/class/net/proton0").exists() {
         Some(Some("ProtonVPN".to_string()))
     } else {
         Some(None)
@@ -74,18 +85,20 @@ pub fn active_proton_server_via_dbus() -> Option<Option<String>> {
 }
 
 /// Spawns a detached background watcher subscribed to NetworkManager `PropertiesChanged`
-/// signals on the system bus. Debounces signal bursts by 250ms before firing `on_change`.
-pub fn spawn_network_event_watcher<F>(stop: Arc<(Mutex<bool>, Condvar)>, on_change: F)
+/// signals on the shared system bus. Immediately forwards relevant events to `on_change`
+/// so a trailing-edge scheduler can coalesce bursts without dropping late `ACTIVATED` states.
+pub fn spawn_network_event_watcher<F>(stop: Arc<AtomicBool>, on_change: F)
 where
     F: Fn() + Send + 'static,
 {
     thread::spawn(move || {
-        let Ok(conn) = Connection::system() else {
+        let Some(conn) = shared_system_connection() else {
             return;
         };
         let Ok(props_proxy) = zbus::blocking::fdo::PropertiesProxy::builder(&conn)
             .destination(NM_BUS)
             .and_then(|b| b.path(NM_PATH))
+            .map(|b| b.cache_properties(CacheProperties::No))
             .and_then(|b| b.build())
         else {
             return;
@@ -94,11 +107,8 @@ where
             return;
         };
 
-        let debounce = Duration::from_millis(250);
-        let mut last_fired: Option<Instant> = None;
-
         for sig in signals {
-            if stop.0.lock().is_ok_and(|g| *g) {
+            if stop.load(Ordering::SeqCst) {
                 return;
             }
             let relevant = sig.args().is_ok_and(|args| {
@@ -109,22 +119,9 @@ where
                     || changed.contains_key("PrimaryConnection")
                     || changed.contains_key("State")
             });
-            if !relevant {
-                continue;
+            if relevant {
+                on_change();
             }
-
-            let now = Instant::now();
-            if let Some(prev) = last_fired
-                && now.duration_since(prev) < debounce
-            {
-                continue;
-            }
-            last_fired = Some(now);
-            thread::sleep(Duration::from_millis(120));
-            if stop.0.lock().is_ok_and(|g| *g) {
-                return;
-            }
-            on_change();
         }
     });
 }

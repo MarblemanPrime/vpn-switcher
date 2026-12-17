@@ -2,6 +2,8 @@
 Description=VPN Switcher System Tray (Cloudflare WARP / ProtonVPN)
 After=graphical-session.target NetworkManager.service
 PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -12,6 +14,8 @@ RestartSec=3
 # PrivateTmp=yes places user services in an unprivileged_userns profile that blocks
 # D-Bus calls to snap.proton-vpn and breaks snap-confine.
 UMask=0077
+LimitCORE=0
+TasksMax=64
 
 [Install]
 WantedBy=graphical-session.target

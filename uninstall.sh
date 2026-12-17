@@ -15,7 +15,7 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop vpn-switcher-tray.service 2>/dev/null || true
     systemctl --user disable --now vpn-switcher.service 2>/dev/null || true
 fi
-pkill -x vpn-switcher 2>/dev/null || true
+pkill -u "$(id -u)" -x vpn-switcher 2>/dev/null || true
 
 rm -f "$BIN_TARGET" "$APP_DESKTOP" "$AUTOSTART_DESKTOP" "$ICON_TARGET" "$SYSTEMD_UNIT"
 

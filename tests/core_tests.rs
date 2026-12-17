@@ -1,30 +1,34 @@
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ksni::Tray;
 use vpn_switcher::icons::{IconState, render_icon};
 use vpn_switcher::manager::{ActiveVpn, VpnManager, VpnStatus};
 use vpn_switcher::nm::parse_nm_active_connection_id;
-use vpn_switcher::process::{command_exists_in_path, run_with_timeout};
+use vpn_switcher::process::{command_exists_in_path, run_with_timeout, sanitize_output_snippet};
 use vpn_switcher::proton::{
     JSON_SENTINEL, ProtonBackend, ProtonConnectOutcome, ProtonInstallKind,
     parse_nmcli_proton_server, parse_sentinel_json, split_nmcli_terse_line,
 };
 use vpn_switcher::shortcut::{
-    DEFAULT_SHORTCUT, ShortcutSpec, format_gvariant_string_list, parse_gvariant_string_list,
+    DEFAULT_SHORTCUT, ShortcutSpec, escape_desktop_exec_arg, format_gvariant_string_list,
+    parse_gvariant_string_list,
 };
 use vpn_switcher::state::{
     MAX_RECENT_SERVERS, StateStore, SwitcherState, is_valid_server_name,
     read_proton_persisted_server_from_paths, read_proton_recents_server_from_paths,
     resolve_lock_path,
 };
-use vpn_switcher::tray::{VpnTray, resolve_visuals};
-use vpn_switcher::warp::{WarpBackend, WarpState, parse_warp_status_output};
+use vpn_switcher::tray::{VpnTray, icon_state_for, resolve_visuals};
+use vpn_switcher::warp::{
+    WarpBackend, WarpState, parse_warp_status_output, should_fallback_from_json_flag,
+};
 
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -44,6 +48,7 @@ fn temp_dir(name: &str) -> PathBuf {
 #[derive(Clone)]
 struct FakeWarp {
     status: Arc<Mutex<WarpState>>,
+    status_calls: Arc<AtomicUsize>,
     connect_calls: Arc<AtomicUsize>,
     disconnect_calls: Arc<AtomicUsize>,
 }
@@ -52,6 +57,7 @@ impl FakeWarp {
     fn new(initial: WarpState) -> Self {
         Self {
             status: Arc::new(Mutex::new(initial)),
+            status_calls: Arc::new(AtomicUsize::new(0)),
             connect_calls: Arc::new(AtomicUsize::new(0)),
             disconnect_calls: Arc::new(AtomicUsize::new(0)),
         }
@@ -60,6 +66,7 @@ impl FakeWarp {
 
 impl WarpBackend for FakeWarp {
     fn get_status(&self) -> WarpState {
+        self.status_calls.fetch_add(1, Ordering::SeqCst);
         *self.status.lock().unwrap()
     }
 
@@ -301,7 +308,12 @@ fn manager_switch_and_toggle_orchestration() {
     assert_eq!(store.load().last_proton_server.as_deref(), Some("FR#185"));
     assert_eq!(store.load().last_active_vpn.as_deref(), Some("warp"));
 
+    let before_toggle_calls = warp.status_calls.load(Ordering::SeqCst);
     let back_to_proton = mgr.toggle();
+    assert_eq!(
+        warp.status_calls.load(Ordering::SeqCst) - before_toggle_calls,
+        2
+    );
     assert!(back_to_proton.ok);
     assert_eq!(back_to_proton.target, "proton");
     assert_eq!(back_to_proton.server.as_deref(), Some("FR#185"));
@@ -365,7 +377,7 @@ fn icons_and_tray_menu_invariants() {
         assert!(icon.data.iter().any(|&b| b != 0));
     }
 
-    let (tx, _rx) = std::sync::mpsc::channel();
+    let (tx, _rx) = std::sync::mpsc::sync_channel(8);
     let status = VpnStatus {
         warp_state: WarpState::Connected,
         proton_state: "disconnected",
@@ -378,6 +390,7 @@ fn icons_and_tray_menu_invariants() {
     };
     let (icon_state, title, desc) = resolve_visuals(&status);
     assert_eq!(icon_state, IconState::Warp);
+    assert_eq!(icon_state_for(&status), IconState::Warp);
     assert!(title.contains("WARP"));
     assert!(desc.contains("FR#185"));
 
@@ -520,4 +533,98 @@ fn nm_dbus_connection_id_parser_handles_proton_and_ignores_killswitch() {
     );
     assert_eq!(parse_nm_active_connection_id("pvpn-killswitch"), None);
     assert_eq!(parse_nm_active_connection_id("Sogra"), None);
+}
+
+#[test]
+fn state_store_rejects_symlinks_and_serializes_concurrent_updates() {
+    let dir = temp_dir("state-symlink-concurrent");
+    let real_file = dir.join("real.json");
+    fs::write(&real_file, r#"{"last_proton_server":"US#1"}"#).unwrap();
+    let link_path = dir.join("link.json");
+    symlink(&real_file, &link_path).unwrap();
+
+    let symlink_store = StateStore::new(link_path);
+    assert_eq!(symlink_store.load(), SwitcherState::default());
+
+    let shared_store = StateStore::new(dir.join("shared.json"));
+    let s1 = shared_store.clone();
+    let s2 = shared_store.clone();
+    let t1 = thread::spawn(move || {
+        for i in 0..10 {
+            s1.record_proton_server(&format!("FR#{i}"), Some("proton"))
+                .unwrap();
+        }
+    });
+    let t2 = thread::spawn(move || {
+        for _ in 0..10 {
+            s2.set_shortcut_binding(Some("Super+Ctrl+S")).unwrap();
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let final_state = shared_store.load();
+    assert!(final_state.last_proton_server.is_some());
+    assert_eq!(
+        final_state.shortcut_binding.as_deref(),
+        Some("Super+Ctrl+S")
+    );
+    assert_eq!(final_state.last_active_vpn.as_deref(), Some("proton"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn process_runner_handles_grandchild_timeout_and_sanitizes_output() {
+    let start = Instant::now();
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "(sleep 3 &) ; sleep 3"]);
+    let err = run_with_timeout(&mut cmd, None, Duration::from_millis(150)).unwrap_err();
+    assert!(err.contains("timed out"));
+    assert!(start.elapsed() < Duration::from_millis(1200));
+
+    let dirty = "\x1b[31mError:\x1b[0m\tbad\n\routput\x07 here   ";
+    assert_eq!(sanitize_output_snippet(dirty, 50), "Error: bad output here");
+    assert_eq!(sanitize_output_snippet("abcdefghij", 5), "abcde...");
+}
+
+#[test]
+fn shortcut_hardening_escaping_and_limits() {
+    let long = format!("Super+Ctrl+{}", "A".repeat(80));
+    assert!(ShortcutSpec::parse(&long).is_err());
+
+    assert_eq!(
+        ShortcutSpec::default_binding(),
+        ShortcutSpec::parse(DEFAULT_SHORTCUT).unwrap()
+    );
+
+    let items = vec![
+        "/path/with'quote".to_string(),
+        r"/path/with\backslash".to_string(),
+    ];
+    let encoded = format_gvariant_string_list(&items);
+    let decoded = parse_gvariant_string_list(&encoded);
+    assert_eq!(decoded, items);
+
+    assert_eq!(
+        escape_desktop_exec_arg("/home/user/.local/bin/vpn-switcher"),
+        "/home/user/.local/bin/vpn-switcher"
+    );
+    assert_eq!(
+        escape_desktop_exec_arg("/home/my user/bin/vpn$switcher\n"),
+        "\"/home/my user/bin/vpn\\$switcher\""
+    );
+}
+
+#[test]
+fn warp_json_fallback_detection() {
+    assert!(should_fallback_from_json_flag(
+        "error: unexpected argument '--json' found"
+    ));
+    assert!(should_fallback_from_json_flag(
+        "error: Found argument '--json' which wasn't expected"
+    ));
+    assert!(!should_fallback_from_json_flag(
+        "Error: Unable to connect to CloudflareWARP daemon."
+    ));
 }

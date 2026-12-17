@@ -2,13 +2,12 @@ use anyhow::{Context, Result, bail};
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, ToolTip, Tray};
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::icons::{IconState, icon_for};
 use crate::ipc::start_control_service;
@@ -18,7 +17,11 @@ use crate::notify::{notify_switch, send_notification};
 use crate::shortcut::{
     DEFAULT_SHORTCUT, ShortcutSpec, disable_shortcut, enable_shortcut, shortcut_status,
 };
-use crate::state::runtime_lock_path;
+use crate::state::{open_private_lock_file, runtime_lock_path};
+
+const TRAY_CMD_CHANNEL_CAP: usize = 32;
+const EVENT_SETTLE_DELAY: Duration = Duration::from_millis(300);
+const EVENT_MAX_BURST_HOLD: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
@@ -35,11 +38,11 @@ pub struct VpnTray {
     pub status: VpnStatus,
     pub shortcut_enabled: bool,
     pub shortcut_binding: String,
-    tx: Sender<TrayCommand>,
+    tx: SyncSender<TrayCommand>,
 }
 
 impl VpnTray {
-    pub fn new(status: VpnStatus, tx: Sender<TrayCommand>) -> Self {
+    pub fn new(status: VpnStatus, tx: SyncSender<TrayCommand>) -> Self {
         Self {
             status,
             shortcut_enabled: false,
@@ -55,7 +58,19 @@ impl VpnTray {
     }
 
     fn send(&self, cmd: TrayCommand) {
-        let _ = self.tx.send(cmd);
+        let _ = self.tx.try_send(cmd);
+    }
+}
+
+pub fn icon_state_for(status: &VpnStatus) -> IconState {
+    if status.switching {
+        return IconState::Switching;
+    }
+    match status.active_vpn {
+        ActiveVpn::Warp => IconState::Warp,
+        ActiveVpn::Proton => IconState::Proton,
+        ActiveVpn::Both => IconState::Both,
+        ActiveVpn::None => IconState::Off,
     }
 }
 
@@ -114,8 +129,7 @@ impl Tray for VpnTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        let (icon_state, _, _) = resolve_visuals(&self.status);
-        vec![icon_for(icon_state)]
+        vec![icon_for(icon_state_for(&self.status))]
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -303,22 +317,35 @@ struct InstanceLock {
 impl InstanceLock {
     fn acquire() -> Result<Self> {
         let path = runtime_lock_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("failed to open lock file {}", path.display()))?;
+        let file = open_private_lock_file(&path)?;
         if file.try_lock().is_err() {
             bail!("vpn-switcher tray is already running.");
         }
         Ok(Self { _file: file })
+    }
+}
+
+#[derive(Default)]
+struct SchedulerState {
+    stopped: bool,
+    event_deadline: Option<Instant>,
+    burst_start: Option<Instant>,
+}
+
+fn trigger_coalesced_refresh(
+    tx: &SyncSender<TrayCommand>,
+    busy: &AtomicBool,
+    refresh_queued: &AtomicBool,
+) {
+    if busy.load(Ordering::SeqCst) {
+        return;
+    }
+    if refresh_queued
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+        && tx.try_send(TrayCommand::Refresh(false)).is_err()
+    {
+        refresh_queued.store(false, Ordering::SeqCst);
     }
 }
 
@@ -354,7 +381,7 @@ fn resolve_initial_shortcut(manager: &VpnManager) -> (bool, String) {
 
 pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()> {
     let _lock = InstanceLock::acquire()?;
-    let (tx, rx) = mpsc::channel::<TrayCommand>();
+    let (tx, rx) = mpsc::sync_channel::<TrayCommand>(TRAY_CMD_CHANNEL_CAP);
 
     let initial_status = manager.get_status();
     let (sc_enabled, sc_binding) = resolve_initial_shortcut(&manager);
@@ -379,48 +406,88 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
 
     let _control_conn = start_control_service(tx.clone());
 
-    let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-    let stop_sig = Arc::clone(&stop_signal);
+    let stop_nm = Arc::new(AtomicBool::new(false));
+    let scheduler = Arc::new((Mutex::new(SchedulerState::default()), Condvar::new()));
+
+    let stop_sig_nm = Arc::clone(&stop_nm);
+    let sched_sig = Arc::clone(&scheduler);
     let tx_sig = tx.clone();
     let _ = ctrlc::set_handler(move || {
-        let (lock, cvar) = &*stop_sig;
-        if let Ok(mut stopped) = lock.lock() {
-            *stopped = true;
+        stop_sig_nm.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*sched_sig;
+        if let Ok(mut st) = lock.lock() {
+            st.stopped = true;
             cvar.notify_all();
         }
-        let _ = tx_sig.send(TrayCommand::Quit);
+        let _ = tx_sig.try_send(TrayCommand::Quit);
     });
 
     let poll_secs = poll_interval_secs.max(1);
-    let stop_poll = Arc::clone(&stop_signal);
     let busy = Arc::new(AtomicBool::new(false));
+    let refresh_queued = Arc::new(AtomicBool::new(false));
+
     let busy_net = Arc::clone(&busy);
-    let tx_net = tx.clone();
-    spawn_network_event_watcher(Arc::clone(&stop_signal), move || {
-        if !busy_net.load(Ordering::SeqCst) {
-            let _ = tx_net.send(TrayCommand::Refresh(false));
+    let sched_net = Arc::clone(&scheduler);
+    spawn_network_event_watcher(Arc::clone(&stop_nm), move || {
+        if busy_net.load(Ordering::SeqCst) {
+            return;
+        }
+        let (lock, cvar) = &*sched_net;
+        if let Ok(mut st) = lock.lock() {
+            if st.stopped {
+                return;
+            }
+            let now = Instant::now();
+            let burst_start = *st.burst_start.get_or_insert(now);
+            let next_deadline = (now + EVENT_SETTLE_DELAY).min(burst_start + EVENT_MAX_BURST_HOLD);
+            st.event_deadline = Some(next_deadline);
+            cvar.notify_all();
         }
     });
 
+    let sched_poll = Arc::clone(&scheduler);
     let busy_poll = Arc::clone(&busy);
+    let queued_poll = Arc::clone(&refresh_queued);
     let tx_poll = tx;
     let poll_thread = thread::spawn(move || {
-        let (lock, cvar) = &*stop_poll;
+        let (lock, cvar) = &*sched_poll;
         let interval = Duration::from_secs(poll_secs);
-        let Ok(mut stopped) = lock.lock() else {
+        let Ok(mut st) = lock.lock() else {
             return;
         };
-        while !*stopped {
-            let (next_guard, _timeout) = match cvar.wait_timeout(stopped, interval) {
-                Ok(res) => res,
-                Err(_) => return,
-            };
-            stopped = next_guard;
-            if *stopped {
-                return;
-            }
-            if !busy_poll.load(Ordering::SeqCst) {
-                let _ = tx_poll.send(TrayCommand::Refresh(false));
+        while !st.stopped {
+            if let Some(deadline) = st.event_deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    st.event_deadline = None;
+                    st.burst_start = None;
+                    drop(st);
+                    trigger_coalesced_refresh(&tx_poll, &busy_poll, &queued_poll);
+                    st = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    continue;
+                }
+                let wait_for = deadline.saturating_duration_since(now);
+                st = match cvar.wait_timeout(st, wait_for) {
+                    Ok((g, _)) => g,
+                    Err(_) => return,
+                };
+            } else {
+                let (next_g, timeout_res) = match cvar.wait_timeout(st, interval) {
+                    Ok(res) => res,
+                    Err(_) => return,
+                };
+                st = next_g;
+                if !st.stopped && timeout_res.timed_out() {
+                    drop(st);
+                    trigger_coalesced_refresh(&tx_poll, &busy_poll, &queued_poll);
+                    st = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
             }
         }
     });
@@ -500,8 +567,7 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                         }
                     } else {
                         let spec = ShortcutSpec::parse(&current_binding)
-                            .or_else(|_| ShortcutSpec::parse(DEFAULT_SHORTCUT))
-                            .expect("DEFAULT_SHORTCUT must always parse");
+                            .unwrap_or_else(|_| ShortcutSpec::default_binding());
                         match enable_shortcut(&spec) {
                             Ok(st) => {
                                 let disp = st.binding.unwrap_or_else(|| spec.to_display());
@@ -533,6 +599,7 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                 }));
             }
             TrayCommand::Refresh(manual) => {
+                refresh_queued.store(false, Ordering::SeqCst);
                 if busy.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -556,9 +623,10 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                 }
             }
             TrayCommand::Quit => {
-                let (lock, cvar) = &*stop_signal;
-                if let Ok(mut stopped) = lock.lock() {
-                    *stopped = true;
+                stop_nm.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*scheduler;
+                if let Ok(mut st) = lock.lock() {
+                    st.stopped = true;
                     cvar.notify_all();
                 }
                 break;
@@ -566,9 +634,10 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
         }
     }
 
-    let (lock, cvar) = &*stop_signal;
-    if let Ok(mut stopped) = lock.lock() {
-        *stopped = true;
+    stop_nm.store(true, Ordering::SeqCst);
+    let (lock, cvar) = &*scheduler;
+    if let Ok(mut st) = lock.lock() {
+        st.stopped = true;
         cvar.notify_all();
     }
     let _ = poll_thread.join();

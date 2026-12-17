@@ -1,9 +1,11 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::shortcut::ShortcutSpec;
@@ -12,6 +14,9 @@ pub const MAX_RECENT_SERVERS: usize = 5;
 const MAX_JSON_FILE_BYTES: u64 = 256 * 1024;
 const MAX_SERVER_NAME_LEN: usize = 64;
 
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static STATE_PROCESS_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn is_valid_server_name(raw: &str) -> bool {
     let s = raw.trim();
     if s.is_empty() || s.len() > MAX_SERVER_NAME_LEN || s.starts_with('-') {
@@ -19,6 +24,37 @@ pub fn is_valid_server_name(raw: &str) -> bool {
     }
     s.bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'-' | b'_' | b'.'))
+}
+
+fn ensure_private_parent(parent: &Path) -> Result<()> {
+    fs::create_dir_all(parent)?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some("vpn-switcher") {
+        let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Safely opens or creates a private (`0600`) lock file while refusing symlinks or non-regular files.
+pub fn open_private_lock_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        ensure_private_parent(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        bail!(
+            "refusing to open non-regular or symlink lock file {}",
+            path.display()
+        );
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to open lock file {}", path.display()))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,8 +128,28 @@ impl StateStore {
         &self.path
     }
 
+    fn state_lock_path(&self) -> PathBuf {
+        self.path.with_file_name(".state.lock")
+    }
+
+    fn with_state_lock<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let _mem_guard = STATE_PROCESS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock_file = open_private_lock_file(&self.state_lock_path())?;
+        lock_file
+            .lock()
+            .context("failed to acquire state file lock")?;
+        let res = f();
+        let _ = lock_file.unlock();
+        res
+    }
+
     pub fn load(&self) -> SwitcherState {
-        let Some(raw) = read_bounded_file(&self.path, MAX_JSON_FILE_BYTES) else {
+        let Some(raw) = read_bounded_file(&self.path, MAX_JSON_FILE_BYTES, true) else {
             return SwitcherState::default();
         };
         serde_json::from_str::<SwitcherState>(&raw)
@@ -106,15 +162,20 @@ impl StateStore {
             .path
             .parent()
             .context("state path must have a parent directory")?;
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
+        ensure_private_parent(parent)?;
 
         let payload = serde_json::to_string_pretty(&state.clone().normalized())? + "\n";
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_path = parent.join(format!(".state.{}.{}.tmp", std::process::id(), nanos));
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".state.{}.{}.{}.tmp",
+            std::process::id(),
+            seq,
+            nanos
+        ));
 
         {
             let mut file = OpenOptions::new()
@@ -138,50 +199,68 @@ impl StateStore {
         server_name: &str,
         active_vpn: Option<&str>,
     ) -> Result<SwitcherState> {
-        let cleaned = server_name.trim();
-        let valid_server = is_valid_server_name(cleaned);
-        let mut state = self.load();
-        if valid_server {
-            let owned = cleaned.to_string();
-            state.last_proton_server = Some(owned.clone());
-            let mut next = vec![owned.clone()];
-            for existing in state.recent_proton_servers {
-                if existing != owned {
-                    next.push(existing);
+        self.with_state_lock(|| {
+            let cleaned = server_name.trim();
+            let valid_server = is_valid_server_name(cleaned);
+            let mut state = self.load();
+            if valid_server {
+                let owned = cleaned.to_string();
+                state.last_proton_server = Some(owned.clone());
+                let mut next = vec![owned.clone()];
+                for existing in state.recent_proton_servers {
+                    if existing != owned {
+                        next.push(existing);
+                    }
                 }
+                next.truncate(MAX_RECENT_SERVERS);
+                state.recent_proton_servers = next;
             }
-            next.truncate(MAX_RECENT_SERVERS);
-            state.recent_proton_servers = next;
-        }
-        if let Some(vpn) = active_vpn {
-            state.last_active_vpn = Some(vpn.to_string());
-        } else if !valid_server {
-            state.last_active_vpn = None;
-        }
-        state = state.normalized();
-        self.save(&state)?;
-        Ok(state)
+            if let Some(vpn) = active_vpn {
+                state.last_active_vpn = Some(vpn.to_string());
+            } else if !valid_server {
+                state.last_active_vpn = None;
+            }
+            state = state.normalized();
+            self.save(&state)?;
+            Ok(state)
+        })
     }
 
     pub fn set_last_active_vpn(&self, active_vpn: Option<&str>) -> Result<SwitcherState> {
-        let mut state = self.load();
-        state.last_active_vpn = active_vpn.map(ToString::to_string);
-        state = state.normalized();
-        self.save(&state)?;
-        Ok(state)
+        self.with_state_lock(|| {
+            let mut state = self.load();
+            state.last_active_vpn = active_vpn.map(ToString::to_string);
+            state = state.normalized();
+            self.save(&state)?;
+            Ok(state)
+        })
     }
 
     pub fn set_shortcut_binding(&self, binding: Option<&str>) -> Result<SwitcherState> {
-        let mut state = self.load();
-        state.shortcut_binding = binding.map(ToString::to_string);
-        state = state.normalized();
-        self.save(&state)?;
-        Ok(state)
+        self.with_state_lock(|| {
+            let mut state = self.load();
+            state.shortcut_binding = binding.map(ToString::to_string);
+            state = state.normalized();
+            self.save(&state)?;
+            Ok(state)
+        })
     }
 }
 
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
+fn read_bounded_file(path: &Path, max_bytes: u64, reject_symlink: bool) -> Option<String> {
+    if reject_symlink {
+        let sm = fs::symlink_metadata(path).ok()?;
+        if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+            return None;
+        }
+    } else {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+    }
+
+    let file = File::open(path).ok()?;
     let mut buf = String::new();
     file.take(max_bytes).read_to_string(&mut buf).ok()?;
     Some(buf)
@@ -262,7 +341,7 @@ pub fn default_proton_recents_paths() -> Vec<PathBuf> {
 
 pub fn read_proton_persisted_server_from_paths(paths: &[PathBuf]) -> Option<String> {
     for path in paths {
-        let Some(raw) = read_bounded_file(path, MAX_JSON_FILE_BYTES) else {
+        let Some(raw) = read_bounded_file(path, MAX_JSON_FILE_BYTES, false) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -284,7 +363,7 @@ pub fn read_proton_persisted_server_from_paths(paths: &[PathBuf]) -> Option<Stri
 
 pub fn read_proton_recents_server_from_paths(paths: &[PathBuf]) -> Option<String> {
     for path in paths {
-        let Some(raw) = read_bounded_file(path, MAX_JSON_FILE_BYTES) else {
+        let Some(raw) = read_bounded_file(path, MAX_JSON_FILE_BYTES, false) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {

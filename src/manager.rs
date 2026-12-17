@@ -1,13 +1,14 @@
 use serde::Serialize;
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use crate::proton::{ProtonBackend, SystemProtonBackend};
-use crate::state::{StateStore, default_state_path, is_valid_server_name, switch_lock_path};
+use crate::state::{
+    StateStore, default_state_path, is_valid_server_name, open_private_lock_file, switch_lock_path,
+};
 use crate::warp::{SystemWarpBackend, WarpBackend, WarpState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -102,18 +103,7 @@ impl VpnManager {
 
     fn try_acquire_switch_lock(&self) -> Option<SwitchGuard<'_>> {
         let mem_guard = self.switch_lock.try_lock().ok()?;
-        if let Some(parent) = self.switch_lock_file.parent() {
-            let _ = fs::create_dir_all(parent);
-            let _ = fs::set_permissions(parent, Permissions::from_mode(0o700));
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&self.switch_lock_file)
-            .ok()?;
+        let file = open_private_lock_file(&self.switch_lock_file).ok()?;
         if file.try_lock().is_err() {
             return None;
         }
@@ -152,6 +142,14 @@ impl VpnManager {
         if let Ok(mut guard) = self.switching_state.lock() {
             *guard = (active, message.into());
         }
+    }
+
+    fn emit_switching_snapshot(&self, initial: &VpnStatus, message: String) {
+        self.set_switching(true, message.clone());
+        let mut snapshot = initial.clone();
+        snapshot.switching = true;
+        snapshot.switching_message = message;
+        self.emit_status(snapshot);
     }
 
     fn current_switching(&self) -> (bool, String) {
@@ -211,12 +209,19 @@ impl VpnManager {
         }
     }
 
-    fn resolve_target_proton_server(&self, explicit_server: Option<&str>) -> Option<String> {
+    fn resolve_target_proton_server(
+        &self,
+        explicit_server: Option<&str>,
+        known_last: Option<&str>,
+    ) -> Option<String> {
         if let Some(srv) = explicit_server {
             let trimmed = srv.trim();
             if is_valid_server_name(trimmed) {
                 return Some(trimmed.to_string());
             }
+        }
+        if let Some(last) = known_last {
+            return Some(last.to_string());
         }
         let state = self.state_store.load();
         state
@@ -235,9 +240,8 @@ impl VpnManager {
             };
         };
 
-        self.set_switching(true, "Switching to Cloudflare WARP...");
         let initial = self.get_status();
-        self.emit_status(initial.clone());
+        self.emit_switching_snapshot(&initial, "Switching to Cloudflare WARP...".to_string());
 
         let result = self.run_switch_to_warp(&initial);
 
@@ -319,11 +323,11 @@ impl VpnManager {
             };
         };
 
-        let target_server = self.resolve_target_proton_server(server_name);
-        let label = target_server.as_deref().unwrap_or("Fastest");
-        self.set_switching(true, format!("Switching to ProtonVPN ({label})..."));
         let initial = self.get_status();
-        self.emit_status(initial.clone());
+        let target_server =
+            self.resolve_target_proton_server(server_name, initial.last_proton_server.as_deref());
+        let label = target_server.as_deref().unwrap_or("Fastest");
+        self.emit_switching_snapshot(&initial, format!("Switching to ProtonVPN ({label})..."));
 
         let result = self.run_switch_to_proton(&initial, target_server);
 
@@ -395,17 +399,37 @@ impl VpnManager {
     }
 
     pub fn toggle(&self) -> SwitchResult {
-        let status = self.get_status();
-        if status.warp_state.is_active() {
-            return self.switch_to_proton(None);
-        }
-        if status.proton_state == "connected" {
-            return self.switch_to_warp();
-        }
-        if let Some(ref last) = status.last_proton_server {
-            return self.switch_to_proton(Some(last));
-        }
-        self.switch_to_warp()
+        let Some(_guard) = self.try_acquire_switch_lock() else {
+            return SwitchResult {
+                ok: false,
+                target: "busy",
+                server: None,
+                message: "A VPN switch is already in progress.".to_string(),
+                fallback: false,
+            };
+        };
+
+        let initial = self.get_status();
+        let result = if initial.warp_state.is_active() {
+            let target =
+                self.resolve_target_proton_server(None, initial.last_proton_server.as_deref());
+            let label = target.as_deref().unwrap_or("Fastest");
+            self.emit_switching_snapshot(&initial, format!("Switching to ProtonVPN ({label})..."));
+            self.run_switch_to_proton(&initial, target)
+        } else if initial.proton_state == "connected" {
+            self.emit_switching_snapshot(&initial, "Switching to Cloudflare WARP...".to_string());
+            self.run_switch_to_warp(&initial)
+        } else if let Some(ref last) = initial.last_proton_server {
+            self.emit_switching_snapshot(&initial, format!("Switching to ProtonVPN ({last})..."));
+            self.run_switch_to_proton(&initial, Some(last.clone()))
+        } else {
+            self.emit_switching_snapshot(&initial, "Switching to Cloudflare WARP...".to_string());
+            self.run_switch_to_warp(&initial)
+        };
+
+        self.set_switching(false, "");
+        self.emit_status(self.get_status());
+        result
     }
 
     pub fn disconnect_all(&self) -> SwitchResult {
@@ -419,9 +443,8 @@ impl VpnManager {
             };
         };
 
-        self.set_switching(true, "Disconnecting VPNs...");
         let initial = self.get_status();
-        self.emit_status(initial.clone());
+        self.emit_switching_snapshot(&initial, "Disconnecting VPNs...".to_string());
 
         let result = {
             let mut errors = Vec::new();

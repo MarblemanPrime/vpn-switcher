@@ -88,6 +88,7 @@ trap cleanup EXIT
 make_tmp_dir() {
     if [ -z "$WORK_TMP" ]; then
         WORK_TMP="$(mktemp -d)"
+        chmod 700 "$WORK_TMP"
     fi
     echo "$WORK_TMP"
 }
@@ -110,7 +111,7 @@ stop_existing_instances() {
         systemctl --user stop vpn-switcher-tray.service 2>/dev/null || true
         systemctl --user stop vpn-switcher.service 2>/dev/null || true
     fi
-    pkill -x vpn-switcher 2>/dev/null || true
+    pkill -u "$(id -u)" -x vpn-switcher 2>/dev/null || true
     sleep 0.2
 }
 
@@ -130,14 +131,14 @@ download_release_into() {
 
     if command -v curl >/dev/null 2>&1; then
         local api_json asset_url sums_url
-        api_json="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+        api_json="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
         if [ -n "$api_json" ]; then
-            asset_url="$(printf '%s\n' "$api_json" | grep -Eo "https://[^\"]+vpn-switcher-[^\"]*-${arch}-linux\.tar\.gz" | head -n 1 || true)"
-            sums_url="$(printf '%s\n' "$api_json" | grep -Eo 'https://[^"]+SHA256SUMS\.txt' | head -n 1 || true)"
+            asset_url="$(printf '%s\n' "$api_json" | grep -Eo "https://github\.com/${REPO_SLUG}/releases/download/[^\"]+/vpn-switcher-[^\"]*-${arch}-linux\.tar\.gz" | head -n 1 || true)"
+            sums_url="$(printf '%s\n' "$api_json" | grep -Eo "https://github\.com/${REPO_SLUG}/releases/download/[^\"]+/SHA256SUMS\.txt" | head -n 1 || true)"
             if [ -n "$asset_url" ] && [ -n "$sums_url" ]; then
                 echo "Downloading latest prebuilt release (${arch}) via curl..."
-                curl -fsSL "$asset_url" -o "${dest_dir}/$(basename "$asset_url")"
-                curl -fsSL "$sums_url" -o "${dest_dir}/SHA256SUMS.txt"
+                curl --proto '=https' --tlsv1.2 -fsSL "$asset_url" -o "${dest_dir}/$(basename "$asset_url")"
+                curl --proto '=https' --tlsv1.2 -fsSL "$sums_url" -o "${dest_dir}/SHA256SUMS.txt"
                 verify_and_extract_tarball "$dest_dir" "$pattern"
                 return $?
             fi
@@ -151,27 +152,46 @@ verify_and_extract_tarball() {
     local dest_dir="$1"
     local pattern="$2"
     local tarball
-    tarball="$(find "$dest_dir" -maxdepth 1 -name "$pattern" | head -n 1 || true)"
+    tarball="$(find "$dest_dir" -maxdepth 1 -type f -name "$pattern" | head -n 1 || true)"
     [ -n "$tarball" ] || return 1
 
-    if [ ! -f "${dest_dir}/SHA256SUMS.txt" ] || ! command -v sha256sum >/dev/null 2>&1; then
+    if [ ! -f "${dest_dir}/SHA256SUMS.txt" ] || [ -L "${dest_dir}/SHA256SUMS.txt" ] || ! command -v sha256sum >/dev/null 2>&1; then
         echo "Warning: SHA256SUMS.txt or sha256sum unavailable; refusing unverified binary." >&2
         return 1
     fi
 
-    local base
+    local base expected_line match_count
     base="$(basename "$tarball")"
-    if ! grep -q "  ${base}\$" "${dest_dir}/SHA256SUMS.txt"; then
-        echo "Warning: checksum entry for ${base} missing from SHA256SUMS.txt; refusing unverified binary." >&2
+    match_count="$(awk -v f="$base" '$0 ~ /^[0-9a-f]{64}  / && substr($0, 67) == f { c++ } END { print c+0 }' "${dest_dir}/SHA256SUMS.txt")"
+    if [ "$match_count" -ne 1 ]; then
+        echo "Warning: invalid or missing SHA256 entry for ${base}; refusing unverified binary." >&2
+        return 1
+    fi
+    expected_line="$(awk -v f="$base" '$0 ~ /^[0-9a-f]{64}  / && substr($0, 67) == f { print; exit }' "${dest_dir}/SHA256SUMS.txt")"
+
+    echo "Verifying SHA256 checksum for ${base}..."
+    (cd "$dest_dir" && printf '%s\n' "$expected_line" | sha256sum -c -) || return 1
+
+    if tar -tzf "$tarball" | awk '
+        /^\// { exit 1 }
+        /(^|\/)\.\.(\/|$)/ { exit 1 }
+    '; then
+        :
+    else
+        echo "Warning: archive contains unsafe path entries; refusing extraction." >&2
         return 1
     fi
 
-    echo "Verifying SHA256 checksum for ${base}..."
-    (cd "$dest_dir" && grep "  ${base}\$" SHA256SUMS.txt | sha256sum -c -) || return 1
-
-    tar --no-same-owner --no-same-permissions -xzf "$tarball" -C "$dest_dir"
-    chmod +x "${dest_dir}/vpn-switcher" 2>/dev/null || true
-    [ -x "${dest_dir}/vpn-switcher" ]
+    local extract_dir="${dest_dir}/extract"
+    mkdir -p "$extract_dir"
+    chmod 700 "$extract_dir"
+    (umask 077 && tar --no-same-owner --no-same-permissions -xzf "$tarball" -C "$extract_dir")
+    if [ -L "${extract_dir}/vpn-switcher" ] || [ ! -f "${extract_dir}/vpn-switcher" ]; then
+        echo "Warning: extracted vpn-switcher binary missing or invalid." >&2
+        return 1
+    fi
+    chmod 755 "${extract_dir}/vpn-switcher" 2>/dev/null || true
+    [ -x "${extract_dir}/vpn-switcher" ]
 }
 
 ensure_cargo() {
@@ -183,9 +203,9 @@ ensure_cargo() {
     fi
     echo "cargo not found; installing minimal Rust toolchain via rustup..."
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+        curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+        wget --https-only --secure-protocol=TLSv1_2 -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
     else
         echo "Cannot install rustup: neither curl nor wget found." >&2
         return 1
@@ -226,18 +246,18 @@ elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/Cargo.toml" ]; then
     if [ "$FORCE_SOURCE" -eq 0 ] && ! command -v cargo >/dev/null 2>&1; then
         TMP_DIR="$(make_tmp_dir)"
         if download_release_into "$TMP_DIR"; then
-            BUILT_BIN="${TMP_DIR}/vpn-switcher"
-            ICON_SRC="${TMP_DIR}/icons/vpn-switcher.svg"
-            SYSTEMD_SRC="${TMP_DIR}/packaging/systemd/vpn-switcher.service"
+            BUILT_BIN="${TMP_DIR}/extract/vpn-switcher"
+            ICON_SRC="${TMP_DIR}/extract/icons/vpn-switcher.svg"
+            SYSTEMD_SRC="${TMP_DIR}/extract/packaging/systemd/vpn-switcher.service"
         fi
     fi
 else
     # Context 3: Piped standalone installer
     TMP_DIR="$(make_tmp_dir)"
     if [ "$FORCE_SOURCE" -eq 0 ] && download_release_into "$TMP_DIR"; then
-        BUILT_BIN="${TMP_DIR}/vpn-switcher"
-        ICON_SRC="${TMP_DIR}/icons/vpn-switcher.svg"
-        SYSTEMD_SRC="${TMP_DIR}/packaging/systemd/vpn-switcher.service"
+        BUILT_BIN="${TMP_DIR}/extract/vpn-switcher"
+        ICON_SRC="${TMP_DIR}/extract/icons/vpn-switcher.svg"
+        SYSTEMD_SRC="${TMP_DIR}/extract/packaging/systemd/vpn-switcher.service"
     else
         SRC_DIR="${TMP_DIR}/src"
         clone_source_into "$SRC_DIR"
@@ -261,11 +281,12 @@ stop_existing_instances
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 755 "$BUILT_BIN" "$BIN_TARGET"
-if [ -f "$ICON_SRC" ]; then
+if [ -n "$ICON_SRC" ] && [ -f "$ICON_SRC" ] && [ ! -L "$ICON_SRC" ]; then
     install -m 644 "$ICON_SRC" "${ICON_DIR}/vpn-switcher.svg"
 fi
 
-cat > "${APP_DIR}/${DESKTOP_NAME}" <<EOF
+desktop_tmp="$(mktemp "${APP_DIR}/.vpn-switcher.desktop.XXXXXX")"
+cat > "$desktop_tmp" <<EOF
 [Desktop Entry]
 Type=Application
 Name=VPN Switcher
@@ -276,6 +297,8 @@ Terminal=false
 Categories=Network;Utility;
 StartupNotify=false
 EOF
+chmod 644 "$desktop_tmp"
+mv -f "$desktop_tmp" "${APP_DIR}/${DESKTOP_NAME}"
 
 if [ "$ENABLE_SHORTCUT" -eq 1 ]; then
     "$BIN_TARGET" shortcut enable "$SHORTCUT_KEY"
@@ -284,14 +307,17 @@ fi
 STARTED_METHOD="not started (--no-start)"
 if [ "$USE_SYSTEMD" -eq 1 ] && systemd_user_available; then
     mkdir -p "$SYSTEMD_USER_DIR"
-    if [ -f "$SYSTEMD_SRC" ]; then
+    if [ -n "$SYSTEMD_SRC" ] && [ -f "$SYSTEMD_SRC" ] && [ ! -L "$SYSTEMD_SRC" ]; then
         install -m 644 "$SYSTEMD_SRC" "${SYSTEMD_USER_DIR}/vpn-switcher.service"
     else
-        cat > "${SYSTEMD_USER_DIR}/vpn-switcher.service" <<'EOF'
+        unit_tmp="$(mktemp "${SYSTEMD_USER_DIR}/.vpn-switcher.service.XXXXXX")"
+        cat > "$unit_tmp" <<'EOF'
 [Unit]
 Description=VPN Switcher System Tray (Cloudflare WARP / ProtonVPN)
 After=graphical-session.target NetworkManager.service
 PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -299,10 +325,14 @@ ExecStart=%h/.local/bin/vpn-switcher tray
 Restart=on-failure
 RestartSec=3
 UMask=0077
+LimitCORE=0
+TasksMax=64
 
 [Install]
 WantedBy=graphical-session.target
 EOF
+        chmod 644 "$unit_tmp"
+        mv -f "$unit_tmp" "${SYSTEMD_USER_DIR}/vpn-switcher.service"
     fi
 
     # Remove duplicate XDG autostart when systemd manages the tray
