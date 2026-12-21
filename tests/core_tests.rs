@@ -254,7 +254,7 @@ fn nmcli_parser_handles_escaped_colons_proton0_and_excludes_killswitch() {
     );
 
     let active = "\
-Sogra:802-11-wireless:wlp0s20f3:activated
+HomeWiFi:802-11-wireless:wlp0s20f3:activated
 pvpn-killswitch-ipv6:dummy:pvpnks0:activated
 ProtonVPN FR#185:wireguard:proton0:activated
 ";
@@ -532,7 +532,7 @@ fn nm_dbus_connection_id_parser_handles_proton_and_ignores_killswitch() {
         Some("ProtonVPN")
     );
     assert_eq!(parse_nm_active_connection_id("pvpn-killswitch"), None);
-    assert_eq!(parse_nm_active_connection_id("Sogra"), None);
+    assert_eq!(parse_nm_active_connection_id("HomeWiFi"), None);
 }
 
 #[test]

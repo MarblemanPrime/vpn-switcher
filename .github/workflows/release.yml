@@ -35,7 +35,8 @@ jobs:
           install -m 644 packaging/systemd/vpn-switcher.service "dist/${PKG}/packaging/systemd/vpn-switcher.service"
           install -m 755 install.sh "dist/${PKG}/install.sh"
           install -m 755 uninstall.sh "dist/${PKG}/uninstall.sh"
-          install -m 644 LICENSE "dist/${PKG}/LICENSE"
+          install -m 644 LICENSE-MIT "dist/${PKG}/LICENSE-MIT"
+          install -m 644 LICENSE-APACHE "dist/${PKG}/LICENSE-APACHE"
           tar --sort=name --owner=0 --group=0 --numeric-owner -C "dist/${PKG}" -czf "${PKG}.tar.gz" .
       - uses: actions/upload-artifact@v4
         with:
