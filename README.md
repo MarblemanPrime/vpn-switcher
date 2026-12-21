@@ -119,6 +119,23 @@ vpn-switcher sync                           # Re-sync ProtonVPN GUI with an acti
 vpn-switcher detect                         # Show detected ProtonVPN backend
 ```
 
+## Formal Verification (Lean 4)
+
+Core logic invariants are formally modeled and machine-checked in Lean 4 under [`formal/`](formal/) (zero `sorry`, zero custom axioms, Lean core only — no Mathlib required):
+
+- **[`State.lean`](formal/VpnSwitcherProofs/State.lean)**: Server-name validation (non-empty, length `≤ 64`, no leading `-`, no shell metacharacters), `recent_proton_servers` cap/dedup/validity, `last_proton_server ∈ recent_proton_servers`, `SwitcherState::normalized` idempotence, and `record_proton_server` invariant preservation.
+- **[`Manager.lean`](formal/VpnSwitcherProofs/Manager.lean)**: WARP/ProtonVPN mutual exclusion, fail-safe abort on disconnect failure (no accidental double tunnel), ProtonVPN → WARP → ProtonVPN round-trip server memory, `disconnect_all` memory preservation, tray-to-toggle consistency, and icon bijection.
+- **[`Shortcut.lean`](formal/VpnSwitcherProofs/Shortcut.lean)**: Modifier requirement, parse/format round-trips across Display/GNOME/XFCE/KDE, GVariant escape round-trip, and preservation of existing user shortcuts on add/remove.
+- **[`SchedulerAndParsers.lean`](formal/VpnSwitcherProofs/SchedulerAndParsers.lean)**: Trailing-edge event coalescer boundedness (no starvation past `t0 + 1000 ms`), ANSI/control-char stripping and length bounding in `sanitize_output_snippet`, NetworkManager `pvpn-killswitch` exclusion, and sentinel JSON parsing.
+
+Formal modeling caught a real bug in `SwitcherState::normalized` where `truncate(5)` could drop `last_proton_server` (breaking both membership and idempotence); this is now fixed in [src/state.rs](src/state.rs) with a regression test.
+
+Run the proofs locally:
+
+```bash
+cd formal && lake build
+```
+
 ## Development
 
 ```bash

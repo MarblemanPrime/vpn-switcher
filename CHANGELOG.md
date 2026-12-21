@@ -4,6 +4,9 @@ All notable changes to `vpn-switcher` are documented in this file.
 
 ## [Unreleased]
 
+- Added Lean 4 formal verification proofs (`formal/`) covering state normalization/validation, manager mutual exclusion & round-trip memory, shortcut parsing/round-trips & GVariant preservation, trailing-edge event coalescing, output sanitization, and NetworkManager/sentinel parsers (zero `sorry`, zero custom axioms).
+- Fixed a bug uncovered by formal verification in `SwitcherState::normalized` (`src/state.rs`) where `truncate(MAX_RECENT_SERVERS)` could drop `last_proton_server` when it appeared at index `>= 5`, violating both membership and idempotence; added regression test.
+- Added `lean-proofs` job to CI (`.github/workflows/ci.yml`).
 - Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT` and `LICENSE-APACHE`).
 - Polished `README.md` with badges, public one-command install, compatibility table, and security/resource summary.
 - Added `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, and GitHub issue templates.

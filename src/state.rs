@@ -87,12 +87,13 @@ impl SwitcherState {
                 }
             }
         }
+        deduped.truncate(MAX_RECENT_SERVERS);
         if let Some(ref last) = self.last_proton_server
             && !deduped.contains(last)
         {
             deduped.insert(0, last.clone());
+            deduped.truncate(MAX_RECENT_SERVERS);
         }
-        deduped.truncate(MAX_RECENT_SERVERS);
         self.recent_proton_servers = deduped;
 
         self.last_active_vpn = match self.last_active_vpn.as_deref() {

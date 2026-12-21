@@ -628,3 +628,24 @@ fn warp_json_fallback_detection() {
         "Error: Unable to connect to CloudflareWARP daemon."
     ));
 }
+
+#[test]
+fn state_normalization_is_idempotent_when_last_server_exceeds_cap() {
+    let state = SwitcherState {
+        last_proton_server: Some("F#6".to_string()),
+        recent_proton_servers: vec![
+            "A#1".to_string(),
+            "B#2".to_string(),
+            "C#3".to_string(),
+            "D#4".to_string(),
+            "E#5".to_string(),
+            "F#6".to_string(),
+        ],
+        last_active_vpn: Some("proton".to_string()),
+        shortcut_binding: None,
+    };
+    let clean = state.normalized();
+    assert_eq!(clean.recent_proton_servers.len(), MAX_RECENT_SERVERS);
+    assert!(clean.recent_proton_servers.contains(&"F#6".to_string()));
+    assert_eq!(clean.clone().normalized(), clean);
+}

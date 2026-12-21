@@ -1,0 +1,6 @@
+name = "vpn_switcher_proofs"
+version = "0.1.0"
+defaultTargets = ["VpnSwitcherProofs"]
+
+[[lean_lib]]
+name = "VpnSwitcherProofs"
