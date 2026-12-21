@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Sanitizes untrusted external command/helper output for display and desktop notifications:
+/// Sanitizes untrusted external command/helper output for display:
 /// strips ANSI CSI escape sequences, collapses control/whitespace characters, and truncates
 /// to `max_chars` Unicode scalar values.
 pub fn sanitize_output_snippet(raw: &str, max_chars: usize) -> String {

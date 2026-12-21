@@ -410,7 +410,7 @@ pub fn resolve_toggle_command() -> String {
         .or_else(|| env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("vpn-switcher"));
     let bin_str = escape_desktop_exec_arg(&bin_path.to_string_lossy());
-    format!("{bin_str} toggle --notify")
+    format!("{bin_str} toggle")
 }
 
 fn installed_binary_path() -> Option<PathBuf> {

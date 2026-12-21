@@ -54,7 +54,7 @@ impl TrayControlService {
 }
 
 /// Registers `io.github.vpnswitcher.Control` on the session bus for the running tray daemon
-/// and shares the connection with notification/Proton helpers.
+/// and shares the connection with ProtonVPN D-Bus helpers.
 /// The returned `Connection` must be kept alive for the lifetime of the tray.
 pub fn start_control_service(tx: SyncSender<TrayCommand>) -> Option<Connection> {
     let service = TrayControlService { tx: Mutex::new(tx) };

@@ -81,10 +81,10 @@ nix build
 ```bash
 vpn-switcher tray [--poll-interval 60]      # Run system tray selector (event-driven, 60s fallback poll)
 vpn-switcher status [--json]                # Show current WARP, ProtonVPN & remembered server
-vpn-switcher toggle [--notify]              # Switch WARP <-> last ProtonVPN server
-vpn-switcher warp [--notify]                # Switch to Cloudflare WARP
-vpn-switcher proton [SERVER] [--notify]     # Switch to last ProtonVPN server (or e.g. FR#197)
-vpn-switcher disconnect [--notify]          # Disconnect both VPNs
+vpn-switcher toggle                        # Switch WARP <-> last ProtonVPN server
+vpn-switcher warp                          # Switch to Cloudflare WARP
+vpn-switcher proton [SERVER]               # Switch to last ProtonVPN server (or e.g. FR#197)
+vpn-switcher disconnect                    # Disconnect both VPNs
 vpn-switcher shortcut enable [KEY]          # Enable global toggle shortcut (default Super+Ctrl+S)
 vpn-switcher shortcut disable               # Disable global toggle shortcut
 vpn-switcher shortcut status [--json]       # Show global shortcut status

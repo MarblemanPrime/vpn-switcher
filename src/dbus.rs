@@ -8,8 +8,8 @@ pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 static SESSION_CONN: Mutex<Option<Connection>> = Mutex::new(None);
 static SYSTEM_CONN: Mutex<Option<Connection>> = Mutex::new(None);
 
-/// Registers an already-established session D-Bus connection so notifications
-/// and ProtonVPN D-Bus helpers share it instead of opening duplicate sockets.
+/// Registers an already-established session D-Bus connection so ProtonVPN
+/// D-Bus helpers share it instead of opening duplicate sockets.
 pub fn register_session_connection(conn: Connection) {
     if let Ok(mut guard) = SESSION_CONN.lock() {
         *guard = Some(conn);

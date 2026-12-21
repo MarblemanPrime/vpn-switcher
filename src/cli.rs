@@ -8,7 +8,6 @@ use crate::ipc::{
     try_remote_warp,
 };
 use crate::manager::{SwitchResult, VpnManager};
-use crate::notify::{notify_switch, send_notification};
 use crate::shortcut::{
     DEFAULT_SHORTCUT, ShortcutSpec, disable_shortcut, enable_shortcut, shortcut_status,
 };
@@ -43,31 +42,16 @@ pub enum Commands {
         json: bool,
     },
     /// Switch between Cloudflare WARP and your last ProtonVPN server.
-    Toggle {
-        /// Send a desktop notification (and delegate to running tray daemon when available).
-        #[arg(long)]
-        notify: bool,
-    },
+    Toggle,
     /// Switch to Cloudflare WARP.
-    Warp {
-        /// Send a desktop notification (and delegate to running tray daemon when available).
-        #[arg(long)]
-        notify: bool,
-    },
+    Warp,
     /// Switch to ProtonVPN (last server or specified server/country).
     Proton {
         /// Optional server name (e.g. FR#197) or 2-letter country code.
         server: Option<String>,
-        /// Send a desktop notification (and delegate to running tray daemon when available).
-        #[arg(long)]
-        notify: bool,
     },
     /// Disconnect both Cloudflare WARP and ProtonVPN.
-    Disconnect {
-        /// Send a desktop notification (and delegate to running tray daemon when available).
-        #[arg(long)]
-        notify: bool,
-    },
+    Disconnect,
     /// Configure an optional global desktop keyboard shortcut for toggling VPNs.
     Shortcut {
         #[command(subcommand)]
@@ -97,10 +81,7 @@ pub enum ShortcutCommand {
     },
 }
 
-fn print_result(result: SwitchResult, notify: bool) -> ExitCode {
-    if notify {
-        notify_switch(&result);
-    }
+fn print_result(result: SwitchResult) -> ExitCode {
     let _ = try_remote_refresh();
     if result.ok {
         println!("{}", result.message);
@@ -142,56 +123,38 @@ pub fn run() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Toggle { notify } => {
-            if notify && try_remote_toggle() {
+        Commands::Toggle => {
+            if try_remote_toggle() {
                 return Ok(ExitCode::SUCCESS);
             }
-            if notify {
-                send_notification("VPN Switcher", "Switching VPN connection...", "network-vpn");
-            }
-            Ok(print_result(VpnManager::default().toggle(), notify))
+            Ok(print_result(VpnManager::default().toggle()))
         }
-        Commands::Warp { notify } => {
-            if notify && try_remote_warp() {
+        Commands::Warp => {
+            if try_remote_warp() {
                 return Ok(ExitCode::SUCCESS);
             }
-            if notify {
-                send_notification(
-                    "VPN Switcher",
-                    "Switching to Cloudflare WARP...",
-                    "network-vpn",
-                );
-            }
-            Ok(print_result(VpnManager::default().switch_to_warp(), notify))
+            Ok(print_result(VpnManager::default().switch_to_warp()))
         }
-        Commands::Proton { server, notify } => {
+        Commands::Proton { server } => {
             if let Some(ref raw) = server {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() && !is_valid_server_name(trimmed) {
-                    let msg = format!("Invalid ProtonVPN server name: {trimmed}");
-                    if notify {
-                        send_notification("VPN Switcher Error", &msg, "dialog-error");
-                    }
-                    eprintln!("{msg}");
+                    eprintln!("Invalid ProtonVPN server name: {trimmed}");
                     return Ok(ExitCode::from(1));
                 }
             }
-            if notify && try_remote_proton(server.as_deref()) {
+            if try_remote_proton(server.as_deref()) {
                 return Ok(ExitCode::SUCCESS);
-            }
-            if notify {
-                send_notification("VPN Switcher", "Switching to ProtonVPN...", "network-vpn");
             }
             Ok(print_result(
                 VpnManager::default().switch_to_proton(server.as_deref()),
-                notify,
             ))
         }
-        Commands::Disconnect { notify } => {
-            if notify && try_remote_disconnect() {
+        Commands::Disconnect => {
+            if try_remote_disconnect() {
                 return Ok(ExitCode::SUCCESS);
             }
-            Ok(print_result(VpnManager::default().disconnect_all(), notify))
+            Ok(print_result(VpnManager::default().disconnect_all()))
         }
         Commands::Shortcut { action } => handle_shortcut_command(action),
         Commands::Detect => {

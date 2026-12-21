@@ -13,7 +13,6 @@ use crate::icons::{IconState, icon_for};
 use crate::ipc::start_control_service;
 use crate::manager::{ActiveVpn, VpnManager, VpnStatus};
 use crate::nm::spawn_network_event_watcher;
-use crate::notify::{notify_switch, send_notification};
 use crate::shortcut::{
     DEFAULT_SHORTCUT, ShortcutSpec, disable_shortcut, enable_shortcut, shortcut_status,
 };
@@ -520,7 +519,9 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                         _ => unreachable!(),
                     };
                     busy_flag.store(false, Ordering::SeqCst);
-                    notify_switch(&res);
+                    if !res.ok && res.target != "busy" {
+                        eprintln!("vpn-switcher: {}", res.message);
+                    }
                 }));
             }
             TrayCommand::ToggleShortcut => {
@@ -551,18 +552,9 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                                 let _ = handle_sc.update(|t: &mut VpnTray| {
                                     t.shortcut_enabled = false;
                                 });
-                                send_notification(
-                                    "VPN Switcher",
-                                    &format!("Disabled shortcut ({current_binding})."),
-                                    "input-keyboard",
-                                );
                             }
                             Err(err) => {
-                                send_notification(
-                                    "VPN Switcher Shortcut Error",
-                                    &err,
-                                    "dialog-error",
-                                );
+                                eprintln!("vpn-switcher shortcut error: {err}");
                             }
                         }
                     } else {
@@ -580,18 +572,9 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
                                     t.shortcut_enabled = true;
                                     t.shortcut_binding = disp_ui;
                                 });
-                                send_notification(
-                                    "VPN Switcher",
-                                    &format!("Shortcut {disp} enabled."),
-                                    "input-keyboard",
-                                );
                             }
                             Err(err) => {
-                                send_notification(
-                                    "VPN Switcher Shortcut Error",
-                                    &err,
-                                    "dialog-error",
-                                );
+                                eprintln!("vpn-switcher shortcut error: {err}");
                             }
                         }
                     }

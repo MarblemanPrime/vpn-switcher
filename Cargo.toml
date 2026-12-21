@@ -1,6 +1,6 @@
 [package]
 name = "vpn-switcher"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 description = "Cross-distro Rust system tray and CLI selector to switch between Cloudflare WARP and your last ProtonVPN server"
 license = "MIT"
