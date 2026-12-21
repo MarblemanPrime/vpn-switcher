@@ -7,6 +7,9 @@
 
 A lightweight, pure-Rust system tray and CLI selector for Linux that switches between **Cloudflare WARP** and **ProtonVPN**, automatically remembering and reconnecting to your **last ProtonVPN server** whenever you switch back from WARP.
 
+> [!NOTE]
+> This project is **100% vibe-coded** — designed, written, and iterated end-to-end with AI assistance under human direction and tested on Linux. Please review the source code yourself before running it in sensitive or high-assurance environments.
+
 ## Quick Install (One Command)
 
 Installs `vpn-switcher`, sets up autostart (systemd user service or XDG autostart), and starts the tray icon immediately. Prebuilt `x86_64` and `aarch64` GitHub Release binaries are downloaded and SHA-256 verified automatically; otherwise it builds from source.
