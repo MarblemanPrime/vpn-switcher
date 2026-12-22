@@ -194,10 +194,11 @@ impl ShortcutSpec {
         if self.shift {
             parts.push("Shift".to_string());
         }
-        let key_disp = if self.key.len() == 1 {
-            self.key.to_ascii_uppercase()
-        } else {
-            self.key.clone()
+        let key_disp = match self.key.as_str() {
+            "Page_Up" => "PgUp".to_string(),
+            "Page_Down" => "PgDown".to_string(),
+            key if key.len() == 1 => key.to_ascii_uppercase(),
+            _ => self.key.clone(),
         };
         parts.push(key_disp);
         parts.join("+")
@@ -288,8 +289,8 @@ fn normalize_key(raw: &str) -> Result<String, String> {
         "insert" => Ok("Insert".to_string()),
         "home" => Ok("Home".to_string()),
         "end" => Ok("End".to_string()),
-        "page_up" | "pageup" => Ok("Page_Up".to_string()),
-        "page_down" | "pagedown" => Ok("Page_Down".to_string()),
+        "page_up" | "pageup" | "pgup" => Ok("Page_Up".to_string()),
+        "page_down" | "pagedown" | "pgdown" => Ok("Page_Down".to_string()),
         "up" => Ok("Up".to_string()),
         "down" => Ok("Down".to_string()),
         "left" => Ok("Left".to_string()),
