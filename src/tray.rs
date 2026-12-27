@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use ksni::blocking::TrayMethods;
-use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, StandardItem, Submenu};
 use ksni::{Category, Icon, MenuItem, ToolTip, Tray};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,11 +142,11 @@ impl Tray for VpnTray {
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         self.send(TrayCommand::Toggle);
     }
 
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+    fn secondary_activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         self.send(TrayCommand::Toggle);
     }
 
@@ -226,7 +226,7 @@ impl Tray for VpnTray {
             MenuItem::Standard(StandardItem {
                 label: quick_label,
                 enabled: !busy,
-                activate: Box::new(move |tray: &mut Self| tray.send(quick_cmd.clone())),
+                activate: Box::new(move |tray: &mut Self, _| tray.send(quick_cmd.clone())),
                 ..Default::default()
             }),
             MenuItem::Separator,
@@ -234,14 +234,16 @@ impl Tray for VpnTray {
                 label: "Cloudflare WARP".to_string(),
                 checked: warp_checked,
                 enabled: !busy,
-                activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::SwitchToWarp)),
+                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::SwitchToWarp)),
                 ..Default::default()
             }),
             MenuItem::Checkmark(CheckmarkItem {
                 label: format!("ProtonVPN ({proton_display})"),
                 checked: proton_checked,
                 enabled: !busy,
-                activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::SwitchToProton(None))),
+                activate: Box::new(|tray: &mut Self, _| {
+                    tray.send(TrayCommand::SwitchToProton(None))
+                }),
                 ..Default::default()
             }),
         ];
@@ -263,7 +265,7 @@ impl Tray for VpnTray {
                     MenuItem::Standard(StandardItem {
                         label,
                         enabled: !busy,
-                        activate: Box::new(move |tray: &mut Self| {
+                        activate: Box::new(move |tray: &mut Self, _| {
                             tray.send(TrayCommand::SwitchToProton(Some(srv_clone.clone())));
                         }),
                         ..Default::default()
@@ -271,7 +273,7 @@ impl Tray for VpnTray {
                 })
                 .collect();
 
-            items.push(MenuItem::SubMenu(SubMenu {
+            items.push(MenuItem::Submenu(Submenu {
                 label: "Recent ProtonVPN".to_string(),
                 submenu: sub_items,
                 ..Default::default()
@@ -282,27 +284,27 @@ impl Tray for VpnTray {
         items.push(MenuItem::Standard(StandardItem {
             label: "Disconnect All".to_string(),
             enabled: !busy && self.status.active_vpn != ActiveVpn::None,
-            activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::DisconnectAll)),
+            activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::DisconnectAll)),
             ..Default::default()
         }));
         items.push(MenuItem::Standard(StandardItem {
             label: "Refresh Status".to_string(),
             enabled: !busy,
-            activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::Refresh(true))),
+            activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::Refresh(true))),
             ..Default::default()
         }));
         items.push(MenuItem::Checkmark(CheckmarkItem {
             label: format!("Shortcut: {}", self.shortcut_binding),
             checked: self.shortcut_enabled,
             enabled: !busy,
-            activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::ToggleShortcut)),
+            activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::ToggleShortcut)),
             ..Default::default()
         }));
         items.push(MenuItem::Separator);
         items.push(MenuItem::Standard(StandardItem {
             label: "Quit".to_string(),
             enabled: true,
-            activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::Quit)),
+            activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::Quit)),
             ..Default::default()
         }));
 

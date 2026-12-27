@@ -113,7 +113,7 @@ systemd_graphical_session_active() {
     systemctl --user is-active --quiet graphical-session.target 2>/dev/null
 }
 
-rustc_supports_edition_2024() {
+rustc_meets_msrv() {
     command -v rustc >/dev/null 2>&1 || return 1
     local version major minor
     version="$(rustc --version 2>/dev/null | awk '{print $2}' || true)"
@@ -123,7 +123,7 @@ rustc_supports_edition_2024() {
     minor="${minor%%-*}"
     case "$major" in ''|*[!0-9]*) return 1 ;; esac
     case "$minor" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 85 ]; }
+    [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 89 ]; }
 }
 
 stop_existing_instances() {
@@ -219,15 +219,15 @@ verify_and_extract_tarball() {
 }
 
 ensure_cargo() {
-    if command -v cargo >/dev/null 2>&1 && rustc_supports_edition_2024; then
+    if command -v cargo >/dev/null 2>&1 && rustc_meets_msrv; then
         return 0
     fi
     if [ "$ALLOW_RUSTUP" -ne 1 ]; then
-        echo "Rust >= 1.85 (edition 2024) is required to build vpn-switcher from source." >&2
+        echo "Rust >= 1.89 is required to build vpn-switcher from source." >&2
         return 1
     fi
     if command -v rustc >/dev/null 2>&1; then
-        echo "rustc is older than 1.85 (edition 2024 required); installing/updating Rust via rustup..."
+        echo "rustc is older than 1.89; installing/updating Rust via rustup..."
     else
         echo "cargo not found; installing minimal Rust toolchain via rustup..."
     fi
@@ -240,10 +240,10 @@ ensure_cargo() {
         return 1
     fi
     export PATH="${HOME}/.cargo/bin:${PATH}"
-    if command -v cargo >/dev/null 2>&1 && rustc_supports_edition_2024; then
+    if command -v cargo >/dev/null 2>&1 && rustc_meets_msrv; then
         return 0
     fi
-    echo "Rust >= 1.85 (edition 2024) is required to build vpn-switcher from source." >&2
+    echo "Rust >= 1.89 is required to build vpn-switcher from source." >&2
     return 1
 }
 

@@ -5,8 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
-use zbus::blocking::Connection;
-use zbus::zvariant::OwnedValue;
+use zbus::{Connection, OwnedVariant, Type, Variant, block_on};
 
 use crate::dbus::shared_session_connection;
 use crate::nm::active_proton_server_via_dbus;
@@ -179,8 +178,8 @@ pub struct ProtonConnectOutcome {
     pub fallback: bool,
 }
 
-#[derive(Debug, Deserialize, zbus::zvariant::Type)]
-struct DBusMenuNode(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+#[derive(Debug, Deserialize, Type)]
+struct DBusMenuNode(i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
 #[derive(Debug, Clone, Deserialize)]
 struct HelperResponse {
@@ -807,13 +806,13 @@ pub fn parse_sentinel_json(stdout: &str) -> Option<String> {
 }
 
 fn find_proton_dbus_menus(conn: &Connection) -> Vec<(String, DBusMenuNode)> {
-    let Ok(reply) = conn.call_method(
+    let Ok(reply) = block_on(conn.call_method(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
         Some("org.freedesktop.DBus"),
         "ListNames",
         &(),
-    ) else {
+    )) else {
         return Vec::new();
     };
     let Ok(names) = reply.body().deserialize::<Vec<String>>() else {
@@ -826,13 +825,13 @@ fn find_proton_dbus_menus(conn: &Connection) -> Vec<(String, DBusMenuNode)> {
         if !bus_name.starts_with("org.kde.StatusNotifierItem-proton.vpn.app.gtk-") {
             continue;
         }
-        if let Ok(layout_reply) = conn.call_method(
+        if let Ok(layout_reply) = block_on(conn.call_method(
             Some(bus_name.as_str()),
             "/MenuBar",
             Some("com.canonical.dbusmenu"),
             "GetLayout",
             &(0_i32, -1_i32, &empty_props),
-        ) && let Ok((_rev, layout)) = layout_reply.body().deserialize::<(u32, DBusMenuNode)>()
+        )) && let Ok((_rev, layout)) = layout_reply.body().deserialize::<(u32, DBusMenuNode)>()
         {
             menus.push((bus_name, layout));
         }
@@ -841,25 +840,25 @@ fn find_proton_dbus_menus(conn: &Connection) -> Vec<(String, DBusMenuNode)> {
 }
 
 fn click_proton_dbus_menu_item(conn: &Connection, bus_name: &str, item_id: i32) -> bool {
-    let empty_data = zbus::zvariant::Value::from("");
-    conn.call_method(
+    let empty_data = Variant::from("");
+    block_on(conn.call_method(
         Some(bus_name),
         "/MenuBar",
         Some("com.canonical.dbusmenu"),
         "Event",
         &(item_id, "clicked", empty_data, 0_u32),
-    )
+    ))
     .is_ok()
 }
 
 fn dbus_name_has_owner(conn: &Connection, bus_name: &str) -> bool {
-    let Ok(reply) = conn.call_method(
+    let Ok(reply) = block_on(conn.call_method(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
         Some("org.freedesktop.DBus"),
         "NameHasOwner",
         &(bus_name,),
-    ) else {
+    )) else {
         return false;
     };
     reply.body().deserialize::<bool>().unwrap_or(false)
@@ -897,15 +896,15 @@ fn find_dbus_menu_node_id(node: &DBusMenuNode, labels: &[&str]) -> Option<i32> {
     None
 }
 
-fn unwrap_variant<'a>(mut val: &'a zbus::zvariant::Value<'a>) -> &'a zbus::zvariant::Value<'a> {
-    while let zbus::zvariant::Value::Value(inner) = val {
+fn unwrap_variant<'a>(mut val: &'a Variant<'a>) -> &'a Variant<'a> {
+    while let Variant::Variant(inner) = val {
         val = inner;
     }
     val
 }
 
-fn find_dbus_menu_item_id(node: &zbus::zvariant::Value<'_>, labels: &[&str]) -> Option<i32> {
-    let zbus::zvariant::Value::Structure(structure) = unwrap_variant(node) else {
+fn find_dbus_menu_item_id(node: &Variant<'_>, labels: &[&str]) -> Option<i32> {
+    let Variant::Structure(structure) = unwrap_variant(node) else {
         return None;
     };
     let fields = structure.fields();
@@ -914,7 +913,7 @@ fn find_dbus_menu_item_id(node: &zbus::zvariant::Value<'_>, labels: &[&str]) -> 
     }
     let item_id = fields[0].downcast_ref::<i32>().ok()?;
 
-    if let zbus::zvariant::Value::Dict(props) = unwrap_variant(&fields[1]) {
+    if let Variant::Dict(props) = unwrap_variant(&fields[1]) {
         let mut label = String::new();
         let mut enabled = true;
         let mut visible = true;
@@ -948,7 +947,7 @@ fn find_dbus_menu_item_id(node: &zbus::zvariant::Value<'_>, labels: &[&str]) -> 
         }
     }
 
-    if let zbus::zvariant::Value::Array(children) = unwrap_variant(&fields[2]) {
+    if let Variant::Array(children) = unwrap_variant(&fields[2]) {
         for child in children.iter() {
             if let Some(found) = find_dbus_menu_item_id(child, labels) {
                 return Some(found);

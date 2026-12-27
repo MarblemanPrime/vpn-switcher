@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 use std::time::Duration;
-use zbus::blocking::Connection;
+use zbus::{Connection, block_on};
 
 pub const DEFAULT_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 pub const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -17,19 +17,21 @@ pub fn register_session_connection(conn: Connection) {
 }
 
 fn build_session_connection(timeout: Duration) -> Option<Connection> {
-    zbus::blocking::connection::Builder::session()
-        .ok()?
-        .method_timeout(timeout)
-        .build()
-        .ok()
+    block_on(
+        zbus::connection::Builder::session()
+            .method_timeout(timeout)
+            .build(),
+    )
+    .ok()
 }
 
 fn build_system_connection(timeout: Duration) -> Option<Connection> {
-    zbus::blocking::connection::Builder::system()
-        .ok()?
-        .method_timeout(timeout)
-        .build()
-        .ok()
+    block_on(
+        zbus::connection::Builder::system()
+            .method_timeout(timeout)
+            .build(),
+    )
+    .ok()
 }
 
 fn get_or_reconnect(
@@ -75,13 +77,13 @@ pub fn session_bus_name_has_owner(bus_name: &str) -> bool {
     let Some(conn) = shared_session_connection() else {
         return false;
     };
-    let Ok(reply) = conn.call_method(
+    let Ok(reply) = block_on(conn.call_method(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
         Some("org.freedesktop.DBus"),
         "NameHasOwner",
         &(bus_name,),
-    ) else {
+    )) else {
         return false;
     };
     reply.body().deserialize::<bool>().unwrap_or(false)

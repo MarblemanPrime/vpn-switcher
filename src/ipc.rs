@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 use std::sync::mpsc::SyncSender;
-use zbus::blocking::Connection;
+use zbus::{Connection, block_on};
 
 use crate::dbus::{
     DEFAULT_DBUS_TIMEOUT, register_session_connection, short_timeout_session_connection,
@@ -58,15 +58,14 @@ impl TrayControlService {
 /// The returned `Connection` must be kept alive for the lifetime of the tray.
 pub fn start_control_service(tx: SyncSender<TrayCommand>) -> Option<Connection> {
     let service = TrayControlService { tx: Mutex::new(tx) };
-    let conn = zbus::blocking::connection::Builder::session()
-        .ok()?
-        .method_timeout(DEFAULT_DBUS_TIMEOUT)
-        .name(CONTROL_BUS_NAME)
-        .ok()?
-        .serve_at(CONTROL_OBJECT_PATH, service)
-        .ok()?
-        .build()
-        .ok()?;
+    let conn = block_on(
+        zbus::connection::Builder::session()
+            .method_timeout(DEFAULT_DBUS_TIMEOUT)
+            .name(CONTROL_BUS_NAME)
+            .serve_at(CONTROL_OBJECT_PATH, service)
+            .build(),
+    )
+    .ok()?;
     register_session_connection(conn.clone());
     Some(conn)
 }
@@ -75,13 +74,13 @@ fn call_remote_no_args(method: &str) -> bool {
     let Some(conn) = short_timeout_session_connection() else {
         return false;
     };
-    let Ok(reply) = conn.call_method(
+    let Ok(reply) = block_on(conn.call_method(
         Some(CONTROL_BUS_NAME),
         CONTROL_OBJECT_PATH,
         Some(CONTROL_INTERFACE),
         method,
         &(),
-    ) else {
+    )) else {
         return false;
     };
     reply.body().deserialize::<bool>().unwrap_or(false)
@@ -103,13 +102,13 @@ pub fn try_remote_proton(server: Option<&str>) -> bool {
     let Some(conn) = short_timeout_session_connection() else {
         return false;
     };
-    let Ok(reply) = conn.call_method(
+    let Ok(reply) = block_on(conn.call_method(
         Some(CONTROL_BUS_NAME),
         CONTROL_OBJECT_PATH,
         Some(CONTROL_INTERFACE),
         "SwitchToProton",
         &(arg,),
-    ) else {
+    )) else {
         return false;
     };
     reply.body().deserialize::<bool>().unwrap_or(false)

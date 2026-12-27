@@ -951,13 +951,13 @@ fn kde_enable(spec: &ShortcutSpec, command: &str) -> Result<ShortcutStatus, Stri
 
 fn kde_disable(command: &str) -> Result<ShortcutStatus, String> {
     if let Some(conn) = shared_session_connection() {
-        let _ = conn.call_method(
+        let _ = zbus::block_on(conn.call_method(
             Some("org.kde.kglobalaccel"),
             "/kglobalaccel",
             Some("org.kde.KGlobalAccel"),
             "unregister",
             &(KDE_TOGGLE_DESKTOP, "_launch"),
-        );
+        ));
     }
     if let Some(kwrite) = kwriteconfig_bin() {
         let mut cmd = Command::new(kwrite);
@@ -1027,12 +1027,12 @@ fn kde_reload() {
         }
     }
     if let Some(conn) = shared_session_connection() {
-        let _ = conn.call_method(
+        let _ = zbus::block_on(conn.call_method(
             Some("org.kde.KWin"),
             "/KWin",
             Some("org.kde.KWin"),
             "reconfigure",
             &(),
-        );
+        ));
     }
 }

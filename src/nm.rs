@@ -1,10 +1,13 @@
+use futures_core::Stream;
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant, block_on};
 
 use crate::dbus::shared_system_connection;
 
@@ -35,31 +38,30 @@ pub fn parse_nm_active_connection_id(id: &str) -> Option<String> {
 /// - `None` when NetworkManager / system D-Bus is unavailable (caller should fall back)
 pub fn active_proton_server_via_dbus() -> Option<Option<String>> {
     let conn = shared_system_connection()?;
-    let reply = conn
-        .call_method(
-            Some(NM_BUS),
-            NM_PATH,
-            Some(DBUS_PROPS_IFACE),
-            "Get",
-            &(NM_IFACE, "ActiveConnections"),
-        )
-        .ok()?;
-    let active_val: OwnedValue = reply.body().deserialize().ok()?;
+    let reply = block_on(conn.call_method(
+        Some(NM_BUS),
+        NM_PATH,
+        Some(DBUS_PROPS_IFACE),
+        "Get",
+        &(NM_IFACE, "ActiveConnections"),
+    ))
+    .ok()?;
+    let active_val: OwnedVariant = reply.body().deserialize().ok()?;
     let active_paths: Vec<OwnedObjectPath> = active_val.try_into().ok()?;
 
     for path in active_paths {
-        let Ok(props_msg) = conn.call_method(
+        let Ok(props_msg) = block_on(conn.call_method(
             Some(NM_BUS),
             path.as_str(),
             Some(DBUS_PROPS_IFACE),
             "GetAll",
             &(NM_ACTIVE_CONN_IFACE,),
-        ) else {
+        )) else {
             continue;
         };
         let Ok(props) = props_msg
             .body()
-            .deserialize::<HashMap<String, OwnedValue>>()
+            .deserialize::<HashMap<String, OwnedVariant>>()
         else {
             continue;
         };
@@ -95,33 +97,36 @@ where
         let Some(conn) = shared_system_connection() else {
             return;
         };
-        let Ok(props_proxy) = zbus::blocking::fdo::PropertiesProxy::builder(&conn)
-            .destination(NM_BUS)
-            .and_then(|b| b.path(NM_PATH))
-            .map(|b| b.cache_properties(CacheProperties::No))
-            .and_then(|b| b.build())
-        else {
-            return;
-        };
-        let Ok(signals) = props_proxy.receive_properties_changed() else {
-            return;
-        };
-
-        for sig in signals {
-            if stop.load(Ordering::SeqCst) {
+        block_on(async move {
+            let Ok(props_proxy) = zbus::fdo::PropertiesProxy::builder(&conn)
+                .destination(NM_BUS)
+                .path(NM_PATH)
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await
+            else {
                 return;
+            };
+            let Ok(mut signals) = props_proxy.receive_properties_changed().await else {
+                return;
+            };
+
+            while let Some(sig) = poll_fn(|cx| Pin::new(&mut signals).poll_next(cx)).await {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let relevant = sig.args().is_ok_and(|args| {
+                    let changed = args.changed_properties();
+                    changed.contains_key("ActiveConnections")
+                        || changed.contains_key("Devices")
+                        || changed.contains_key("AllDevices")
+                        || changed.contains_key("PrimaryConnection")
+                        || changed.contains_key("State")
+                });
+                if relevant {
+                    on_change();
+                }
             }
-            let relevant = sig.args().is_ok_and(|args| {
-                let changed = args.changed_properties();
-                changed.contains_key("ActiveConnections")
-                    || changed.contains_key("Devices")
-                    || changed.contains_key("AllDevices")
-                    || changed.contains_key("PrimaryConnection")
-                    || changed.contains_key("State")
-            });
-            if relevant {
-                on_change();
-            }
-        }
+        });
     });
 }

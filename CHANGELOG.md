@@ -4,6 +4,17 @@ All notable changes to `vpn-switcher` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-27
+
+- Upgraded `zbus` to `6.9` and `ksni` to `0.4` (using `default-rt` / `zruntime`), resolving `RUSTSEC-2026-0724` and removing unmaintained `zbus_names`/`zvariant` dependencies.
+- Switched `x86_64` and `aarch64` GitHub Release binaries to static `musl` builds with runtime `--version` and zero-`NEEDED` checks.
+- Fixed autostart on desktop environments that do not activate `graphical-session.target` (XFCE, Cinnamon, MATE, LXQt, Sway, Hyprland, i3) by falling back to XDG autostart automatically.
+- Removed invalid `After=NetworkManager.service` ordering from the `systemd --user` unit.
+- Added `StatusNotifierWatcher` detection to `vpn-switcher detect`, tray startup warnings, and `install.sh` (with GNOME `gnome-shell-extension-appindicator` guidance).
+- Fixed shortcut backend detection so `gsettings` is only used as a fallback when `XDG_CURRENT_DESKTOP` is unset, preventing misdetection on tiling WMs and multi-DE systems.
+- Updated KDE Plasma 6 shortcut enable/disable/reload (`X-KDE-Shortcuts`, `kbuildsycoca6`, D-Bus `unregister`, `plasma-kglobalaccel.service`, `org.kde.KWin.reconfigure`).
+- Hardened `install.sh` with a prebuilt binary `--version` smoke test, `rustc >= 1.89` check, and `PATH` reminder for `~/.local/bin`.
+- Merged PR #1: emit and accept Qt portable key names `PgUp` and `PgDown` on KDE, and synced `formal/VpnSwitcherProofs/Shortcut.lean` proofs.
 - Added Lean 4 formal verification proofs (`formal/`) covering state normalization/validation, manager mutual exclusion & round-trip memory, shortcut parsing/round-trips & GVariant preservation, trailing-edge event coalescing, output sanitization, and NetworkManager/sentinel parsers (zero `sorry`, zero custom axioms).
 - Fixed a bug uncovered by formal verification in `SwitcherState::normalized` (`src/state.rs`) where `truncate(MAX_RECENT_SERVERS)` could drop `last_proton_server` when it appeared at index `>= 5`, violating both membership and idempotence; added regression test.
 - Added `lean-proofs` job to CI (`.github/workflows/ci.yml`).
