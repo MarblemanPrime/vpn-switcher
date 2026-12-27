@@ -498,6 +498,18 @@ fn shortcut_spec_parsing_and_formatting() {
 }
 
 #[test]
+fn kde_page_shortcuts_roundtrip() {
+    for (key, qt_key) in [("Page_Up", "PgUp"), ("Page_Down", "PgDown")] {
+        let spec = ShortcutSpec::parse(&format!("Super+Ctrl+{key}")).unwrap();
+        let accel = spec.to_kde_accel();
+        assert_eq!(accel, format!("Meta+Ctrl+{qt_key}"));
+        assert_eq!(ShortcutSpec::parse(&accel).unwrap(), spec);
+        assert_eq!(spec.to_gtk_accel(), format!("<Super><Control>{key}"));
+        assert_eq!(spec.to_xfce_accel(), format!("<Super><Primary>{key}"));
+    }
+}
+
+#[test]
 fn gvariant_string_list_roundtrip_and_preservation() {
     assert!(parse_gvariant_string_list("@as []").is_empty());
     assert_eq!(format_gvariant_string_list(&[]), "@as []");
