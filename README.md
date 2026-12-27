@@ -34,7 +34,7 @@ cd vpn-switcher
 
 ## Highlights
 
-- **Pure Rust, Zero GUI/Python Runtime Dependencies**: Uses `ksni` + `zbus` (pure-Rust D-Bus `StatusNotifierItem` + `DBusMenu`). The single compiled binary links only `libc.so.6` and `libgcc_s.so.1` — no GTK, Qt, or Python tray bindings required.
+- **Pure Rust, Zero GUI/Python Runtime Dependencies**: Uses `ksni` + `zbus` (pure-Rust D-Bus `StatusNotifierItem` + `DBusMenu`). Prebuilt `x86_64` and `aarch64` release binaries are statically linked with `musl` for broad Linux distro and glibc compatibility — no GTK, Qt, or Python tray bindings required.
 - **Event-Driven NetworkManager D-Bus Monitoring**: Reads active connections directly over system D-Bus and coalesces `PropertiesChanged` signals (300 ms settle / 1 s max hold) for instant status updates without polling subprocesses (60 s safety fallback poll).
 - **Tray Daemon IPC**: Exposes `io.github.vpnswitcher.Control` on the session bus so global shortcuts (`Super+Ctrl+S`) and CLI commands delegate directly to the running tray daemon for immediate `Switching...` feedback.
 - **Cross-Distro ProtonVPN Auto-Detection**:
@@ -59,11 +59,14 @@ cd vpn-switcher
 
 | Environment | System Tray | Global Shortcut Setup |
 |---|---|---|
-| Ubuntu / GNOME (`AppIndicator`) | Supported | Automatic (`gsettings`) |
+| Ubuntu / GNOME (`ubuntu-appindicators`) | Supported | Automatic (`gsettings`) |
+| Vanilla GNOME (Fedora, Debian, Arch) | Requires `gnome-shell-extension-appindicator` | Automatic (`gsettings`) |
 | Cinnamon | Supported | Automatic (`gsettings`) |
 | XFCE | Supported | Automatic (`xfconf-query`) |
 | KDE Plasma | Supported | Automatic (`kwriteconfig6` / `kwriteconfig5`) |
 | Sway / i3 / Hyprland | Supported (Waybar/etc.) | Prints ready-to-paste config lines |
+
+Autostart automatically selects `systemd --user` when `graphical-session.target` is active (GNOME, KDE Plasma) and falls back to XDG autostart (`~/.config/autostart`) on desktop environments that do not activate it (XFCE, Cinnamon, MATE, LXQt, Sway, Hyprland, i3).
 
 ## Security & Resource Footprint
 

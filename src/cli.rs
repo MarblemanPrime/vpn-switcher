@@ -163,6 +163,12 @@ pub fn run() -> Result<ExitCode> {
                 "ProtonVPN backend: {}",
                 manager.detect_proton_install_kind()
             );
+            let watcher = if crate::dbus::has_status_notifier_watcher() {
+                "available"
+            } else {
+                "not detected"
+            };
+            println!("Tray watcher:      {watcher}");
             Ok(ExitCode::SUCCESS)
         }
         Commands::Sync => {

@@ -52,6 +52,12 @@ def AllowedKey.toCanonical : AllowedKey → List Char
   | .left => ['L', 'e', 'f', 't']
   | .right => ['R', 'i', 'g', 'h', 't']
 
+/-- KDE/Qt PortableText key representation matching `ShortcutSpec::to_kde_accel`. -/
+def AllowedKey.toKde : AllowedKey → List Char
+  | .pageUp => ['P', 'g', 'U', 'p']
+  | .pageDown => ['P', 'g', 'D', 'o', 'w', 'n']
+  | k => k.toCanonical
+
 def toLowerChars (cs : List Char) : List Char :=
   cs.map Char.toLower
 
@@ -75,8 +81,10 @@ def namedKeyTable : List (List Char × AllowedKey) :=
   , (['e', 'n', 'd'], .endKey)
   , (['p', 'a', 'g', 'e', '_', 'u', 'p'], .pageUp)
   , (['p', 'a', 'g', 'e', 'u', 'p'], .pageUp)
+  , (['p', 'g', 'u', 'p'], .pageUp)
   , (['p', 'a', 'g', 'e', '_', 'd', 'o', 'w', 'n'], .pageDown)
   , (['p', 'a', 'g', 'e', 'd', 'o', 'w', 'n'], .pageDown)
+  , (['p', 'g', 'd', 'o', 'w', 'n'], .pageDown)
   , (['u', 'p'], .up)
   , (['d', 'o', 'w', 'n'], .down)
   , (['l', 'e', 'f', 't'], .left)
@@ -148,6 +156,22 @@ theorem parseKey_toCanonical (k : AllowedKey) : parseKey k.toCanonical = some k 
   | down => rfl
   | left => rfl
   | right => rfl
+
+theorem parseKey_toKde (k : AllowedKey) : parseKey k.toKde = some k := by
+  cases k with
+  | pageUp => rfl
+  | pageDown => rfl
+  | char c h => exact parseKey_toCanonical (.char c h)
+  | fn n => exact parseKey_toCanonical (.fn n)
+  | space => exact parseKey_toCanonical .space
+  | tab => exact parseKey_toCanonical .tab
+  | insert => exact parseKey_toCanonical .insert
+  | home => exact parseKey_toCanonical .home
+  | endKey => exact parseKey_toCanonical .endKey
+  | up => exact parseKey_toCanonical .up
+  | down => exact parseKey_toCanonical .down
+  | left => exact parseKey_toCanonical .left
+  | right => exact parseKey_toCanonical .right
 
 structure ShortcutSpec where
   superKey : Bool
@@ -230,6 +254,23 @@ theorem classifyMod_toCanonical_none (k : AllowedKey) :
   | left => rfl
   | right => rfl
 
+theorem classifyMod_toKde_none (k : AllowedKey) :
+    classifyMod k.toKde = none := by
+  cases k with
+  | pageUp => rfl
+  | pageDown => rfl
+  | char c h => exact classifyMod_toCanonical_none (.char c h)
+  | fn n => exact classifyMod_toCanonical_none (.fn n)
+  | space => exact classifyMod_toCanonical_none .space
+  | tab => exact classifyMod_toCanonical_none .tab
+  | insert => exact classifyMod_toCanonical_none .insert
+  | home => exact classifyMod_toCanonical_none .home
+  | endKey => exact classifyMod_toCanonical_none .endKey
+  | up => exact classifyMod_toCanonical_none .up
+  | down => exact classifyMod_toCanonical_none .down
+  | left => exact classifyMod_toCanonical_none .left
+  | right => exact classifyMod_toCanonical_none .right
+
 def parseTokensGo (sup ctl alt sh : Bool) (key : Option AllowedKey) :
     List (List Char) → Option ShortcutSpec
   | [] =>
@@ -309,26 +350,30 @@ def ShortcutSpec.toXfceTokens (s : ShortcutSpec) : List (List Char) :=
   modTokens s ['S', 'u', 'p', 'e', 'r'] ['P', 'r', 'i', 'm', 'a', 'r', 'y'] ++ [s.key.toCanonical]
 
 def ShortcutSpec.toKdeTokens (s : ShortcutSpec) : List (List Char) :=
-  modTokens s ['M', 'e', 't', 'a'] ['C', 't', 'r', 'l'] ++ [s.key.toCanonical]
+  modTokens s ['M', 'e', 't', 'a'] ['C', 't', 'r', 'l'] ++ [s.key.toKde]
 
 private theorem parseTokensGo_key_singleton
-    (sup ctl alt sh : Bool) (k : AllowedKey)
+    (sup ctl alt sh : Bool) (k : AllowedKey) (keyTok : List Char)
+    (hmod : classifyMod keyTok = none)
+    (hparse : parseKey keyTok = some k)
     (hm : (sup || ctl || alt || sh) = true) :
-    parseTokensGo sup ctl alt sh none [k.toCanonical] =
+    parseTokensGo sup ctl alt sh none [keyTok] =
       some { superKey := sup, ctrl := ctl, alt := alt, shift := sh, key := k } := by
   unfold parseTokensGo
-  rw [classifyMod_toCanonical_none k, parseKey_toCanonical k]
+  rw [hmod, hparse]
   simp only [parseTokensGo, ShortcutSpec.hasModifier, hm, ite_true]
 
 private theorem roundtrip_generic (s : ShortcutSpec) (hm : s.hasModifier = true)
-    (supTok ctlTok : List Char)
+    (supTok ctlTok keyTok : List Char)
     (hsup : classifyMod supTok = some .sup)
-    (hctl : classifyMod ctlTok = some .ctl) :
-    parseTokens (modTokens s supTok ctlTok ++ [s.key.toCanonical]) = some s := by
+    (hctl : classifyMod ctlTok = some .ctl)
+    (hmod : classifyMod keyTok = none)
+    (hparse : parseKey keyTok = some s.key) :
+    parseTokens (modTokens s supTok ctlTok ++ [keyTok]) = some s := by
   cases s with
   | mk sup ctl alt sh k =>
     have hm' : (sup || ctl || alt || sh) = true := hm
-    have hkey := parseTokensGo_key_singleton sup ctl alt sh k hm'
+    have hkey := parseTokensGo_key_singleton sup ctl alt sh k keyTok hmod hparse hm'
     have hstep_sup : ∀ rest, parseTokensGo false false false false none (supTok :: rest) =
         parseTokensGo true false false false none rest := by
       intro rest; rw [parseTokensGo, hsup]
@@ -352,19 +397,23 @@ private theorem roundtrip_generic (s : ShortcutSpec) (hm : s.hasModifier = true)
 
 theorem roundtrip_display (s : ShortcutSpec) (hm : s.hasModifier = true) :
     parseTokens s.toDisplayTokens = some s :=
-  roundtrip_generic s hm ['S', 'u', 'p', 'e', 'r'] ['C', 't', 'r', 'l'] rfl rfl
+  roundtrip_generic s hm ['S', 'u', 'p', 'e', 'r'] ['C', 't', 'r', 'l'] s.key.toCanonical
+    rfl rfl (classifyMod_toCanonical_none s.key) (parseKey_toCanonical s.key)
 
 theorem roundtrip_gtk (s : ShortcutSpec) (hm : s.hasModifier = true) :
     parseTokens s.toGtkTokens = some s :=
-  roundtrip_generic s hm ['S', 'u', 'p', 'e', 'r'] ['C', 'o', 'n', 't', 'r', 'o', 'l'] rfl rfl
+  roundtrip_generic s hm ['S', 'u', 'p', 'e', 'r'] ['C', 'o', 'n', 't', 'r', 'o', 'l'] s.key.toCanonical
+    rfl rfl (classifyMod_toCanonical_none s.key) (parseKey_toCanonical s.key)
 
 theorem roundtrip_xfce (s : ShortcutSpec) (hm : s.hasModifier = true) :
     parseTokens s.toXfceTokens = some s :=
-  roundtrip_generic s hm ['S', 'u', 'p', 'e', 'r'] ['P', 'r', 'i', 'm', 'a', 'r', 'y'] rfl rfl
+  roundtrip_generic s hm ['S', 'u', 'p', 'e', 'r'] ['P', 'r', 'i', 'm', 'a', 'r', 'y'] s.key.toCanonical
+    rfl rfl (classifyMod_toCanonical_none s.key) (parseKey_toCanonical s.key)
 
 theorem roundtrip_kde (s : ShortcutSpec) (hm : s.hasModifier = true) :
     parseTokens s.toKdeTokens = some s :=
-  roundtrip_generic s hm ['M', 'e', 't', 'a'] ['C', 't', 'r', 'l'] rfl rfl
+  roundtrip_generic s hm ['M', 'e', 't', 'a'] ['C', 't', 'r', 'l'] s.key.toKde
+    rfl rfl (classifyMod_toKde_none s.key) (parseKey_toKde s.key)
 
 /-! ### GVariant string escaping round-trip -/
 

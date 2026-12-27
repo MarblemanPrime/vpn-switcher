@@ -1,6 +1,6 @@
 [Unit]
 Description=VPN Switcher System Tray (Cloudflare WARP / ProtonVPN)
-After=graphical-session.target NetworkManager.service
+After=graphical-session.target
 PartOf=graphical-session.target
 StartLimitIntervalSec=60
 StartLimitBurst=5

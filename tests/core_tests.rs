@@ -17,8 +17,8 @@ use vpn_switcher::proton::{
     parse_nmcli_proton_server, parse_sentinel_json, split_nmcli_terse_line,
 };
 use vpn_switcher::shortcut::{
-    DEFAULT_SHORTCUT, ShortcutSpec, escape_desktop_exec_arg, format_gvariant_string_list,
-    parse_gvariant_string_list,
+    DEFAULT_SHORTCUT, ShortcutBackend, ShortcutSpec, detect_shortcut_backend_with,
+    escape_desktop_exec_arg, format_gvariant_string_list, parse_gvariant_string_list,
 };
 use vpn_switcher::state::{
     MAX_RECENT_SERVERS, StateStore, SwitcherState, is_valid_server_name,
@@ -660,4 +660,56 @@ fn state_normalization_is_idempotent_when_last_server_exceeds_cap() {
     assert_eq!(clean.recent_proton_servers.len(), MAX_RECENT_SERVERS);
     assert!(clean.recent_proton_servers.contains(&"F#6".to_string()));
     assert_eq!(clean.clone().normalized(), clean);
+}
+
+#[test]
+fn shortcut_backend_detection_respects_explicit_desktop_env() {
+    let all_tools = |_: &str| true;
+    let only_gsettings = |cmd: &str| cmd == "gsettings";
+    let only_xfconf = |cmd: &str| cmd == "xfconf-query";
+    let only_kwrite6 = |cmd: &str| cmd == "kwriteconfig6";
+    let only_kwrite5 = |cmd: &str| cmd == "kwriteconfig5";
+
+    for desktop in ["ubuntu:GNOME", "GNOME", "Budgie:GNOME", "pop:GNOME"] {
+        assert_eq!(
+            detect_shortcut_backend_with(desktop, only_gsettings, || true),
+            ShortcutBackend::Gnome
+        );
+    }
+    assert_eq!(
+        detect_shortcut_backend_with("X-Cinnamon", only_gsettings, || true),
+        ShortcutBackend::Cinnamon
+    );
+    assert_eq!(
+        detect_shortcut_backend_with("XFCE", only_xfconf, || true),
+        ShortcutBackend::Xfce
+    );
+    assert_eq!(
+        detect_shortcut_backend_with("KDE", only_kwrite6, || true),
+        ShortcutBackend::Kde
+    );
+    assert_eq!(
+        detect_shortcut_backend_with("KDE", only_kwrite5, || true),
+        ShortcutBackend::Kde
+    );
+    assert_eq!(
+        detect_shortcut_backend_with("KDE", only_gsettings, || true),
+        ShortcutBackend::Unsupported
+    );
+
+    for desktop in ["Hyprland", "sway", "MATE", "LXQt", "COSMIC"] {
+        assert_eq!(
+            detect_shortcut_backend_with(desktop, all_tools, || true),
+            ShortcutBackend::Unsupported
+        );
+    }
+
+    assert_eq!(
+        detect_shortcut_backend_with("", only_gsettings, || true),
+        ShortcutBackend::Gnome
+    );
+    assert_eq!(
+        detect_shortcut_backend_with("", only_gsettings, || false),
+        ShortcutBackend::Unsupported
+    );
 }

@@ -69,3 +69,26 @@ pub fn shared_system_connection() -> Option<Connection> {
 pub fn short_timeout_session_connection() -> Option<Connection> {
     build_session_connection(IPC_CLIENT_TIMEOUT)
 }
+
+/// Returns `true` if `bus_name` currently has an owner on the session D-Bus.
+pub fn session_bus_name_has_owner(bus_name: &str) -> bool {
+    let Some(conn) = shared_session_connection() else {
+        return false;
+    };
+    let Ok(reply) = conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(bus_name,),
+    ) else {
+        return false;
+    };
+    reply.body().deserialize::<bool>().unwrap_or(false)
+}
+
+/// Returns `true` if a `StatusNotifierWatcher` service (KDE or Ayatana) is active on the session bus.
+pub fn has_status_notifier_watcher() -> bool {
+    session_bus_name_has_owner("org.kde.StatusNotifierWatcher")
+        || session_bus_name_has_owner("org.ayatana.StatusNotifierWatcher")
+}

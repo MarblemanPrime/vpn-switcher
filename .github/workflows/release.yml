@@ -16,21 +16,39 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --locked
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Verify static binary runs
+        run: |
+          BIN="target/${{ matrix.target }}/release/vpn-switcher"
+          "./${BIN}" --version
+          if readelf -d "$BIN" | grep -q "(NEEDED)"; then
+            echo "Expected a fully static musl binary, but found dynamic NEEDED entries:" >&2
+            readelf -d "$BIN" | grep "(NEEDED)" >&2
+            exit 1
+          fi
       - name: Package release archive
         env:
           ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
         run: |
           PKG="vpn-switcher-${TAG}-${ARCH}-linux"
           mkdir -p "dist/${PKG}/icons" "dist/${PKG}/packaging/systemd"
-          install -m 755 target/release/vpn-switcher "dist/${PKG}/vpn-switcher"
+          install -m 755 "target/${TARGET}/release/vpn-switcher" "dist/${PKG}/vpn-switcher"
           install -m 644 icons/vpn-switcher.svg "dist/${PKG}/icons/vpn-switcher.svg"
           install -m 644 packaging/systemd/vpn-switcher.service "dist/${PKG}/packaging/systemd/vpn-switcher.service"
           install -m 755 install.sh "dist/${PKG}/install.sh"

@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::dbus::has_status_notifier_watcher;
 use crate::icons::{IconState, icon_for};
 use crate::ipc::start_control_service;
 use crate::manager::{ActiveVpn, VpnManager, VpnStatus};
@@ -391,6 +392,21 @@ pub fn run_tray(manager: Arc<VpnManager>, poll_interval_secs: u64) -> Result<()>
         .assume_sni_available(true)
         .spawn()
         .context("failed to register StatusNotifierItem tray service")?;
+
+    if !has_status_notifier_watcher() {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if desktop.contains("gnome") {
+            eprintln!(
+                "vpn-switcher: no StatusNotifierItem tray watcher detected; on GNOME install and enable the AppIndicator and KStatusNotifierItem Support extension (gnome-shell-extension-appindicator)."
+            );
+        } else {
+            eprintln!(
+                "vpn-switcher: no StatusNotifierItem tray watcher detected on session D-Bus; tray icon will appear once a panel/tray host starts."
+            );
+        }
+    }
 
     let handle_cb = handle.clone();
     let last_cb = Arc::clone(&last_status);

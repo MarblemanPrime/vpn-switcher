@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::dbus::shared_session_connection;
 use crate::process::{command_exists_in_path, run_with_timeout};
 
 pub const DEFAULT_SHORTCUT: &str = "Super+Ctrl+S";
@@ -329,12 +330,18 @@ pub struct ShortcutStatus {
     pub command: String,
 }
 
-pub fn detect_shortcut_backend() -> ShortcutBackend {
-    let desktop = env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+pub fn detect_shortcut_backend_with<F, G>(
+    desktop_raw: &str,
+    has_cmd: F,
+    has_gnome_schema: G,
+) -> ShortcutBackend
+where
+    F: Fn(&str) -> bool,
+    G: Fn() -> bool,
+{
+    let desktop = desktop_raw.trim().to_ascii_lowercase();
 
-    if desktop.contains("cinnamon") && command_exists_in_path("gsettings") {
+    if desktop.contains("cinnamon") && has_cmd("gsettings") {
         return ShortcutBackend::Cinnamon;
     }
     if (desktop.contains("gnome")
@@ -342,22 +349,25 @@ pub fn detect_shortcut_backend() -> ShortcutBackend {
         || desktop.contains("unity")
         || desktop.contains("budgie")
         || desktop.contains("pop"))
-        && command_exists_in_path("gsettings")
+        && has_cmd("gsettings")
     {
         return ShortcutBackend::Gnome;
     }
-    if desktop.contains("xfce") && command_exists_in_path("xfconf-query") {
+    if desktop.contains("xfce") && has_cmd("xfconf-query") {
         return ShortcutBackend::Xfce;
     }
-    if desktop.contains("kde")
-        && (command_exists_in_path("kwriteconfig6") || command_exists_in_path("kwriteconfig5"))
-    {
+    if desktop.contains("kde") && (has_cmd("kwriteconfig6") || has_cmd("kwriteconfig5")) {
         return ShortcutBackend::Kde;
     }
-    if command_exists_in_path("gsettings") && gnome_media_keys_available() {
+    if desktop.is_empty() && has_cmd("gsettings") && has_gnome_schema() {
         return ShortcutBackend::Gnome;
     }
     ShortcutBackend::Unsupported
+}
+
+pub fn detect_shortcut_backend() -> ShortcutBackend {
+    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    detect_shortcut_backend_with(&desktop, command_exists_in_path, gnome_media_keys_available)
 }
 
 fn gnome_media_keys_available() -> bool {
@@ -883,8 +893,9 @@ fn kde_enable(spec: &ShortcutSpec, command: &str) -> Result<ShortcutStatus, Stri
     };
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let safe_cmd: String = command.chars().filter(|c| !c.is_control()).collect();
+    let kde_accel = spec.to_kde_accel();
     let desktop_content = format!(
-        "[Desktop Entry]\nType=Application\nName=VPN Switcher Toggle\nExec={safe_cmd}\nIcon=vpn-switcher\nNoDisplay=true\n"
+        "[Desktop Entry]\nType=Application\nName=VPN Switcher Toggle\nExec={safe_cmd}\nIcon=vpn-switcher\nNoDisplay=true\nX-KDE-Shortcuts={kde_accel}\n"
     );
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -909,8 +920,9 @@ fn kde_enable(spec: &ShortcutSpec, command: &str) -> Result<ShortcutStatus, Stri
         let _ = fs::remove_file(&tmp_path);
         return Err(err.to_string());
     }
+    kde_rebuild_sycoca();
 
-    let val = format!("{},none,VPN Switcher Toggle", spec.to_kde_accel());
+    let val = format!("{kde_accel},none,VPN Switcher Toggle");
     let mut cmd = Command::new(kwrite);
     cmd.args([
         "--file",
@@ -938,6 +950,15 @@ fn kde_enable(spec: &ShortcutSpec, command: &str) -> Result<ShortcutStatus, Stri
 }
 
 fn kde_disable(command: &str) -> Result<ShortcutStatus, String> {
+    if let Some(conn) = shared_session_connection() {
+        let _ = conn.call_method(
+            Some("org.kde.kglobalaccel"),
+            "/kglobalaccel",
+            Some("org.kde.KGlobalAccel"),
+            "unregister",
+            &(KDE_TOGGLE_DESKTOP, "_launch"),
+        );
+    }
     if let Some(kwrite) = kwriteconfig_bin() {
         let mut cmd = Command::new(kwrite);
         cmd.args([
@@ -958,6 +979,7 @@ fn kde_disable(command: &str) -> Result<ShortcutStatus, String> {
     {
         let _ = fs::remove_file(desktop_path);
     }
+    kde_rebuild_sycoca();
     kde_reload();
 
     Ok(ShortcutStatus {
@@ -968,13 +990,49 @@ fn kde_disable(command: &str) -> Result<ShortcutStatus, String> {
     })
 }
 
-fn kde_reload() {
-    for bin in ["kquitapp6", "kquitapp5"] {
+fn kde_rebuild_sycoca() {
+    for bin in ["kbuildsycoca6", "kbuildsycoca5"] {
         if command_exists_in_path(bin) {
             let mut cmd = Command::new(bin);
-            cmd.arg("kglobalaccel");
             let _ = run_with_timeout(&mut cmd, None, CMD_TIMEOUT);
             break;
         }
+    }
+}
+
+fn kde_reload() {
+    if command_exists_in_path("kwriteconfig6") {
+        if command_exists_in_path("systemctl") {
+            let mut is_active = Command::new("systemctl");
+            is_active.args([
+                "--user",
+                "is-active",
+                "--quiet",
+                "plasma-kglobalaccel.service",
+            ]);
+            if run_with_timeout(&mut is_active, None, CMD_TIMEOUT).is_ok_and(|o| o.status.success())
+            {
+                let mut restart = Command::new("systemctl");
+                restart.args(["--user", "try-restart", "plasma-kglobalaccel.service"]);
+                let _ = run_with_timeout(&mut restart, None, CMD_TIMEOUT);
+            }
+        }
+    } else if command_exists_in_path("kquitapp5") {
+        let mut cmd = Command::new("kquitapp5");
+        cmd.arg("kglobalaccel5");
+        if !run_with_timeout(&mut cmd, None, CMD_TIMEOUT).is_ok_and(|o| o.status.success()) {
+            let mut fallback = Command::new("kquitapp5");
+            fallback.arg("kglobalaccel");
+            let _ = run_with_timeout(&mut fallback, None, CMD_TIMEOUT);
+        }
+    }
+    if let Some(conn) = shared_session_connection() {
+        let _ = conn.call_method(
+            Some("org.kde.KWin"),
+            "/KWin",
+            Some("org.kde.KWin"),
+            "reconfigure",
+            &(),
+        );
     }
 }

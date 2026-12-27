@@ -14,6 +14,7 @@ DESKTOP_NAME="vpn-switcher.desktop"
 
 INSTALL_AUTOSTART=1
 USE_SYSTEMD=1
+EXPLICIT_SYSTEMD=0
 START_NOW=1
 ENABLE_SHORTCUT=0
 SHORTCUT_KEY="Super+Ctrl+S"
@@ -30,6 +31,7 @@ for arg in "$@"; do
             ;;
         --systemd)
             USE_SYSTEMD=1
+            EXPLICIT_SYSTEMD=1
             ;;
         --no-start)
             START_NOW=0
@@ -104,6 +106,24 @@ detect_arch() {
 systemd_user_available() {
     command -v systemctl >/dev/null 2>&1 || return 1
     systemctl --user show-environment >/dev/null 2>&1
+}
+
+systemd_graphical_session_active() {
+    systemd_user_available || return 1
+    systemctl --user is-active --quiet graphical-session.target 2>/dev/null
+}
+
+rustc_supports_edition_2024() {
+    command -v rustc >/dev/null 2>&1 || return 1
+    local version major minor
+    version="$(rustc --version 2>/dev/null | awk '{print $2}' || true)"
+    major="${version%%.*}"
+    minor="${version#*.}"
+    minor="${minor%%.*}"
+    minor="${minor%%-*}"
+    case "$major" in ''|*[!0-9]*) return 1 ;; esac
+    case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 85 ]; }
 }
 
 stop_existing_instances() {
@@ -191,17 +211,26 @@ verify_and_extract_tarball() {
         return 1
     fi
     chmod 755 "${extract_dir}/vpn-switcher" 2>/dev/null || true
-    [ -x "${extract_dir}/vpn-switcher" ]
+    [ -x "${extract_dir}/vpn-switcher" ] || return 1
+    if ! "${extract_dir}/vpn-switcher" --version >/dev/null 2>&1; then
+        echo "Warning: prebuilt vpn-switcher binary cannot run on this system; falling back to building from source." >&2
+        return 1
+    fi
 }
 
 ensure_cargo() {
-    if command -v cargo >/dev/null 2>&1; then
+    if command -v cargo >/dev/null 2>&1 && rustc_supports_edition_2024; then
         return 0
     fi
     if [ "$ALLOW_RUSTUP" -ne 1 ]; then
+        echo "Rust >= 1.85 (edition 2024) is required to build vpn-switcher from source." >&2
         return 1
     fi
-    echo "cargo not found; installing minimal Rust toolchain via rustup..."
+    if command -v rustc >/dev/null 2>&1; then
+        echo "rustc is older than 1.85 (edition 2024 required); installing/updating Rust via rustup..."
+    else
+        echo "cargo not found; installing minimal Rust toolchain via rustup..."
+    fi
     if command -v curl >/dev/null 2>&1; then
         curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
     elif command -v wget >/dev/null 2>&1; then
@@ -211,7 +240,11 @@ ensure_cargo() {
         return 1
     fi
     export PATH="${HOME}/.cargo/bin:${PATH}"
-    command -v cargo >/dev/null 2>&1
+    if command -v cargo >/dev/null 2>&1 && rustc_supports_edition_2024; then
+        return 0
+    fi
+    echo "Rust >= 1.85 (edition 2024) is required to build vpn-switcher from source." >&2
+    return 1
 }
 
 clone_source_into() {
@@ -237,6 +270,10 @@ SYSTEMD_SRC=""
 
 if [ -n "$SCRIPT_DIR" ] && [ -x "${SCRIPT_DIR}/vpn-switcher" ] && [ ! -f "${SCRIPT_DIR}/Cargo.toml" ] && [ "$FORCE_SOURCE" -eq 0 ]; then
     # Context 1: Prebuilt release tarball
+    if ! "${SCRIPT_DIR}/vpn-switcher" --version >/dev/null 2>&1; then
+        echo "Error: prebuilt ${SCRIPT_DIR}/vpn-switcher cannot run on this system. Re-run with --from-source." >&2
+        exit 1
+    fi
     BUILT_BIN="${SCRIPT_DIR}/vpn-switcher"
     ICON_SRC="${SCRIPT_DIR}/icons/vpn-switcher.svg"
     SYSTEMD_SRC="${SCRIPT_DIR}/packaging/systemd/vpn-switcher.service"
@@ -305,7 +342,7 @@ if [ "$ENABLE_SHORTCUT" -eq 1 ]; then
 fi
 
 STARTED_METHOD="not started (--no-start)"
-if [ "$USE_SYSTEMD" -eq 1 ] && systemd_user_available; then
+if [ "$USE_SYSTEMD" -eq 1 ] && { systemd_graphical_session_active || { [ "$EXPLICIT_SYSTEMD" -eq 1 ] && systemd_user_available; }; }; then
     mkdir -p "$SYSTEMD_USER_DIR"
     if [ -n "$SYSTEMD_SRC" ] && [ -f "$SYSTEMD_SRC" ] && [ ! -L "$SYSTEMD_SRC" ]; then
         install -m 644 "$SYSTEMD_SRC" "${SYSTEMD_USER_DIR}/vpn-switcher.service"
@@ -314,7 +351,7 @@ if [ "$USE_SYSTEMD" -eq 1 ] && systemd_user_available; then
         cat > "$unit_tmp" <<'EOF'
 [Unit]
 Description=VPN Switcher System Tray (Cloudflare WARP / ProtonVPN)
-After=graphical-session.target NetworkManager.service
+After=graphical-session.target
 PartOf=graphical-session.target
 StartLimitIntervalSec=60
 StartLimitBurst=5
@@ -350,6 +387,14 @@ EOF
         STARTED_METHOD="systemd user service (running)"
     fi
 else
+    if [ "$USE_SYSTEMD" -eq 1 ] && systemd_user_available; then
+        echo "Note: graphical-session.target is not active in this desktop session; using XDG autostart instead of systemd --user."
+        if [ -f "${SYSTEMD_USER_DIR}/vpn-switcher.service" ]; then
+            systemctl --user disable vpn-switcher.service 2>/dev/null || true
+            rm -f "${SYSTEMD_USER_DIR}/vpn-switcher.service"
+            systemctl --user daemon-reload 2>/dev/null || true
+        fi
+    fi
     if [ "$INSTALL_AUTOSTART" -eq 1 ]; then
         mkdir -p "$AUTOSTART_DIR"
         cp "${APP_DIR}/${DESKTOP_NAME}" "${AUTOSTART_DIR}/${DESKTOP_NAME}"
@@ -368,3 +413,21 @@ fi
 echo "Installed binary:        ${BIN_TARGET}"
 echo "Installed desktop entry: ${APP_DIR}/${DESKTOP_NAME}"
 echo "Tray status:             ${STARTED_METHOD}"
+
+desktop_lc="$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')"
+if [[ "$desktop_lc" == *gnome* ]] && "$BIN_TARGET" detect 2>/dev/null | grep -qi "Tray watcher:.*not detected"; then
+    cat <<'EOF'
+Note: No StatusNotifierItem tray watcher detected in this GNOME session.
+To see the tray icon, install and enable "AppIndicator and KStatusNotifierItem Support":
+  Fedora:        sudo dnf install gnome-shell-extension-appindicator
+  Debian/Ubuntu: sudo apt install gnome-shell-extension-appindicator
+Then log out and back in (or enable appindicatorsupport@rgcjonas.gmail.com).
+EOF
+fi
+
+case ":${PATH}:" in
+    *":${BIN_DIR}:"*) ;;
+    *)
+        echo "Note: ${BIN_DIR} is not currently in your PATH. Log out and back in, or add it to your shell profile."
+        ;;
+esac
